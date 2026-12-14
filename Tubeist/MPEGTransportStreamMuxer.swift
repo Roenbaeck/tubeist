@@ -73,6 +73,7 @@ struct MPEGTransportStreamSegment: Sendable, Equatable {
 struct MPEGTransportStreamMuxer {
     static let defaultServiceName = "Tubeist live stream"
     static let packetSize = 188
+    private static let payloadCapacity = packetSize - 4
     static let programAssociationPID: UInt16 = 0x0000
     static let serviceDescriptionPID: UInt16 = 0x0011
     static let videoPID: UInt16 = 0x0100
@@ -206,7 +207,11 @@ struct MPEGTransportStreamMuxer {
         }
 
         var output = Data()
-        output.reserveCapacity(max(Self.packetSize * 2, segment.samples.reduce(0) { $0 + $1.data.count }))
+        // Allow for transport headers, a partial packet per sample and the
+        // initial program tables. Data can still grow for extra tables and SEI.
+        let sourceBytes = segment.samples.reduce(0) { $0 + $1.data.count }
+        let estimatedPackets = sourceBytes / Self.payloadCapacity + segment.samples.count + 3
+        output.reserveCapacity(estimatedPackets * Self.packetSize)
         appendProgramTables(to: &output)
         // One SDT per segment, as in FFmpeg's HLS output. Keep PAT/PMT first
         // as recommended by YouTube, and leave media timing/packetization alone.
@@ -592,14 +597,20 @@ private extension MPEGTransportStreamMuxer {
         var cursor = 0
         var firstPacket = true
         while cursor < pes.count {
+            // Only the first packet carries the start flag and optional PCR.
+            // Write all full continuation packets together, then stuff the tail.
+            if !firstPacket, pes.count - cursor >= Self.payloadCapacity {
+                let count = (pes.count - cursor) / Self.payloadCapacity
+                appendPayloadPackets(pes, from: cursor, count: count, pid: pid, into: &output)
+                cursor += count * Self.payloadCapacity
+                continue
+            }
             let packetPCR = firstPacket ? pcr : nil
             let packetRandomAccess = firstPacket && randomAccess
             let minimumAdaptationSize = packetPCR != nil ? 8 : (packetRandomAccess ? 2 : 0)
-            let maximumPayloadSize = 184 - minimumAdaptationSize
+            let maximumPayloadSize = Self.payloadCapacity - minimumAdaptationSize
             let payloadSize = min(pes.count - cursor, maximumPayloadSize)
-            let adaptationSize = payloadSize == 184 && minimumAdaptationSize == 0
-                ? 0
-                : 184 - payloadSize
+            let adaptationSize = Self.payloadCapacity - payloadSize
             let adaptationFieldControl: UInt8 = adaptationSize == 0 ? 1 : 3
             var packet = transportHeader(
                 pid: pid,
@@ -623,6 +634,36 @@ private extension MPEGTransportStreamMuxer {
             cursor += payloadSize
             firstPacket = false
         }
+    }
+
+    /// One buffer growth and one continuity-counter update per run. Both
+    /// buffers are borrowed only after the output has its final size for the run.
+    mutating func appendPayloadPackets(
+        _ pes: Data, from offset: Int, count: Int, pid: UInt16, into output: inout Data
+    ) {
+        let start = output.count
+        output.count += count * Self.packetSize
+        let pidHigh = UInt8((pid >> 8) & 0x1f)
+        let pidLow = UInt8(pid & 0xff)
+        var counter = continuityCounters[pid, default: 0]
+        output.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            pes.withUnsafeBytes { (source: UnsafeRawBufferPointer) in
+                for index in 0..<count {
+                    let packet = start + index * Self.packetSize
+                    bytes[packet] = 0x47
+                    bytes[packet + 1] = pidHigh
+                    bytes[packet + 2] = pidLow
+                    bytes[packet + 3] = 0x10 | counter
+                    counter = (counter + 1) & 0x0f
+
+                    let input = offset + index * Self.payloadCapacity
+                    let payload = UnsafeRawBufferPointer(rebasing: source[input..<(input + Self.payloadCapacity)])
+                    let target = UnsafeMutableRawBufferPointer(rebasing: bytes[(packet + 4)..<(packet + Self.packetSize)])
+                    target.copyMemory(from: payload)
+                }
+            }
+        }
+        continuityCounters[pid] = counter
     }
 
     mutating func transportHeader(

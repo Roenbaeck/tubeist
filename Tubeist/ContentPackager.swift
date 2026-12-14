@@ -189,6 +189,9 @@ actor RecordingActor {
         if !closed {
             try finalizeFile()
         }
+        // An overflow can arrive after the MP4 writer's final check. Close
+        // the intact prefix before reporting that the recording is incomplete.
+        try fileFailure.check()
     }
 
     func recordingURL() -> URL? {
@@ -255,7 +258,13 @@ actor RecordingActor {
 }
 
 actor OrderedFragmentDispatcher {
+    // At the normal two-second cadence allow up to eight seconds of file
+    // backlog. Bound memory separately for high bitrates and large keyframes.
+    private static let maximumPendingFragments = 4
+    private static let maximumPendingBytes = 32 * 1024 * 1024
     private var pending: [Int: Fragment] = [:]
+    private var fileFailure: RecordingFileFailure?
+    private var overflowed = false
     private var nextExpectedSequence = 0
     private var streams = false
     private var records = false
@@ -266,8 +275,10 @@ actor OrderedFragmentDispatcher {
     var recordsLocally: Bool { records }
     var buffersHighlights: Bool { highlights }
 
-    func prepare(stream: Bool, record: Bool, highlightsEnabled: Bool = false) {
+    func prepare(stream: Bool, record: Bool, highlightsEnabled: Bool = false, fileFailure: RecordingFileFailure?) {
         generation &+= 1
+        self.fileFailure = fileFailure
+        overflowed = false
         isDispatching = false
         pending.removeAll(keepingCapacity: true)
         nextExpectedSequence = 0
@@ -277,6 +288,20 @@ actor OrderedFragmentDispatcher {
     }
 
     func enqueue(_ fragment: Fragment, recording: RecordingActor) async {
+        guard !overflowed, fragment.sequence >= nextExpectedSequence, pending[fragment.sequence] == nil else { return }
+        // Always allow the missing head to drain a full reorder buffer. A slow
+        // file write suspends this actor, so signal the MP4 writer without
+        // waiting for the blocked recording actor to accept another message.
+        if isDispatching || fragment.sequence != nextExpectedSequence {
+            let bytes = pending.values.reduce(0) { $0 + $1.segment.count }
+            guard pending.count < Self.maximumPendingFragments,
+                  fragment.segment.count <= Self.maximumPendingBytes - bytes else {
+                overflowed = true
+                pending.removeAll()
+                fileFailure?.report("Recording storage cannot keep up with encoded fragments")
+                return
+            }
+        }
         pending[fragment.sequence] = fragment
         guard !isDispatching else { return }
         isDispatching = true
@@ -364,8 +389,6 @@ final class ContentPackager: NSObject, AVAssetWriterDelegate, Sendable {
     func beginPackaging(plan: StreamOutputPlan, serviceName: String, sessionID: UUID, highlightSessionID: UUID) async throws {
         guard await !Self.pipeline.isActive else { throw ContentPackagingError.alreadyEncoding }
         recordingCallbacks.prepare(writerID: nil)
-        await fragmentDispatcher.prepare(stream: false, record: plan.recordsLocally,
-                                        highlightsEnabled: plan.highlightsEnabled)
         await HighlightRecorder.shared.prepareForNewSession(sessionID: highlightSessionID, enabled: plan.highlightsEnabled)
         let recordingWriter: RecordingAssetWriter?
         do { recordingWriter = plan.producesMP4Fragments ? try await makeRecordingWriter() : nil }
@@ -375,6 +398,9 @@ final class ContentPackager: NSObject, AVAssetWriterDelegate, Sendable {
             await HighlightRecorder.shared.stopAfterFailure()
             LOG("Highlight buffering unavailable; streaming continues: \(error.localizedDescription)", level: .warning)
         }
+        await fragmentDispatcher.prepare(stream: false, record: plan.recordsLocally,
+                                         highlightsEnabled: plan.highlightsEnabled,
+                                         fileFailure: recordingWriter?.fileFailure)
         if plan.recordsLocally, let recordingWriter {
             await recording.prepareForNewSession(fileFailure: recordingWriter.fileFailure)
         }

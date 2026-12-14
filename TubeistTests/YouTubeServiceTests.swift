@@ -575,6 +575,31 @@ struct YouTubeServiceTests {
         #expect(store.accessToken == "fresh-access")
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) @MainActor
+    func oldRefreshCannotWriteAfterSignOutOrAccountSwitch(switchAccount: Bool) async throws {
+        let store = validMemoryTokenStore()
+        store.expiry = .distantPast
+        let transport = DeferredYouTubeChannelTransport()
+        let cache = YouTubeDiscoveryCache()
+        let monitor = YouTubeService(transport: transport, tokenStore: store, discoveryCache: cache)
+        let settings = YouTubeService(transport: transport, tokenStore: store, discoveryCache: cache)
+        let pending = Task { try await monitor.fetchBroadcastStatus(broadcastId: "previous") }
+        await transport.waitUntilStarted()
+        #expect(settings.signOut())
+        if switchAccount {
+            store.accessToken = "current-access"
+            store.refreshToken = "current-refresh"
+            store.expiry = .distantFuture
+        }
+        await transport.complete(with: .init(
+            data: Data(#"{"access_token":"previous-access","expires_in":3600}"#.utf8), statusCode: 200
+        ))
+        await #expect(throws: YouTubeError.notSignedIn) { try await pending.value }
+        #expect(store.accessToken == (switchAccount ? "current-access" : nil))
+        #expect(store.refreshToken == (switchAccount ? "current-refresh" : nil))
+        #expect(store.expiry == (switchAccount ? .distantFuture : nil))
+    }
+
     @Test @MainActor
     func concurrentRequestsShareOneTokenRefresh() async throws {
         let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)

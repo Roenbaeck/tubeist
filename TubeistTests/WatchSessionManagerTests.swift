@@ -132,7 +132,7 @@ struct WatchSessionManagerTests {
         app.youtubeBroadcastId = "previous"
         let rechecks = RecheckCounter()
         let starts = RecheckCounter()
-        let manager = WatchSessionManager(isAppActive: { true }, startStream: { _ in await starts.increment() },
+        let manager = WatchSessionManager(isAppActive: { true }, startStream: { _ in starts.increment() },
                                           previousYouTubeStreamIsActive: { _ in
             rechecks.increment()
             return stillActive
@@ -145,6 +145,50 @@ struct WatchSessionManagerTests {
         if reply.success {
             while starts.count == 0 { await Task.yield() }
         }
+    }
+
+    @Test @MainActor
+    func startRequiresAnIdlePhoneAndTheLastSessionSeenByTheWatch() async throws {
+        let app = AppState()
+        app.isAppInitialization = false
+        let manager = WatchSessionManager(isAppActive: { true }, startStream: { _ in })
+        manager.appState = app
+        app.setStreamSessionState(.preparing)
+        let id = try #require(app.activitySession?.id)
+        for state in [StreamSessionState.preparing, .live, .stopping] {
+            app.setStreamSessionState(state)
+            let reply = await manager.handle(rawCommand: WatchCommand.start.rawValue, sessionID: id)
+            #expect(!reply.success)
+        }
+        app.setStreamSessionState(.idle)
+        for stale in [nil, UUID()] as [UUID?] {
+            let reply = await manager.handle(rawCommand: WatchCommand.start.rawValue, sessionID: stale)
+            #expect(!reply.success)
+        }
+        let current = await manager.handle(rawCommand: WatchCommand.start.rawValue, sessionID: id)
+        #expect(current.success)
+    }
+
+    @Test @MainActor
+    func startRevalidatesTheSessionAfterTheYouTubeRecheck() async {
+        let defaults = UserDefaults.standard
+        let previousStream = defaults.object(forKey: "Stream")
+        defer { defaults.set(previousStream, forKey: "Stream") }
+        Settings.stream = true
+        let app = AppState()
+        app.isAppInitialization = false
+        app.youtubeStatus = "live"
+        let manager = WatchSessionManager(isAppActive: { true }, startStream: { _ in
+            Issue.record("Stale Start was dispatched")
+        }, previousYouTubeStreamIsActive: { app in
+            app.setStreamSessionState(.preparing)
+            app.setStreamSessionState(.stopping)
+            app.setStreamSessionState(.idle)
+            return false
+        })
+        manager.appState = app
+        let reply = await manager.handle(rawCommand: WatchCommand.start.rawValue)
+        #expect(!reply.success)
     }
 
     @Test @MainActor

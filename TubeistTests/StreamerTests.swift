@@ -269,6 +269,50 @@ struct StreamerTests {
     // Independent of the simulator's saved Stream and Record settings.
     private static let recordingOnly = StreamOutputPlan(streamsToYouTube: false, recordsLocally: true)
 
+    @Test @MainActor
+    func stopWhilePublishingPreparingCannotBeLost() async throws {
+        let app = AppState()
+        let actor = StreamingActor()
+        await actor.setAppState(app)
+        // Keep the main actor occupied until Stop has re-entered the streaming
+        // actor during its hop to publish Preparing. Bound both waits.
+        let stopped = DispatchSemaphore(value: 0)
+        let start = Task.detached { try await actor.beginPreparing() }
+        let stop = Task.detached {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while await actor.sessionState() != .preparing {
+                guard ContinuousClock.now < deadline else { return }
+                await Task.yield()
+            }
+            await actor.requestStop()
+            stopped.signal()
+        }
+        func waitForStop() -> Bool { stopped.wait(timeout: .now() + 3) == .success }
+        #expect(waitForStop())
+        try await start.value
+        await stop.value
+        #expect(await actor.wasStopRequestedDuringPreparation())
+        await #expect(throws: StreamStartError.stoppedDuringPreparation) { try await actor.markLive() }
+        #expect(app.activitySession?.startedAt == nil)
+    }
+
+    @Test @MainActor
+    func queuedWatchStartCannotOutliveAnInterveningSession() async throws {
+        let app = AppState()
+        let actor = StreamingActor()
+        await actor.setAppState(app)
+        let snapshot = StreamStartSnapshot(previousSessionID: app.activitySession?.id)
+        try await actor.beginPreparing()
+        #expect(await actor.beginStopping())
+        await actor.completeStop()
+        await #expect(throws: StreamStartError.sessionChanged) {
+            try await actor.beginPreparing(snapshot: snapshot)
+        }
+        #expect(await actor.sessionState() == .idle)
+        try await actor.beginPreparing(snapshot: .init(previousSessionID: app.activitySession?.id))
+        #expect(app.streamSessionState == .preparing)
+    }
+
     @Test(.timeLimit(.minutes(1))) @MainActor func stopDuringPreflightCancelsStartBeforeItGoesLive() async throws {
         let app = AppState()
         let actor = StreamingActor()

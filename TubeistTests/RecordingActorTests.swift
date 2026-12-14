@@ -17,6 +17,7 @@ enum InjectedRecordingIOError: Error, Equatable {
 final class InjectedRecordingFile: RecordingFileWriting, @unchecked Sendable {
     private let lock = NSLock()
     let writeDelay: TimeInterval
+    let beforeWrite: (@Sendable () -> Void)?
     let failure: InjectedRecordingIOError?
     private var storedData = Data()
     private var storedSynchronizeCount = 0
@@ -26,12 +27,15 @@ final class InjectedRecordingFile: RecordingFileWriting, @unchecked Sendable {
     var synchronizeCount: Int { lock.withLock { storedSynchronizeCount } }
     var closeCount: Int { lock.withLock { storedCloseCount } }
 
-    init(writeDelay: TimeInterval = 0, failure: InjectedRecordingIOError? = nil) {
+    init(writeDelay: TimeInterval = 0, failure: InjectedRecordingIOError? = nil,
+         beforeWrite: (@Sendable () -> Void)? = nil) {
+        self.beforeWrite = beforeWrite
         self.writeDelay = writeDelay
         self.failure = failure
     }
 
     func write(_ data: Data) throws {
+        beforeWrite?()
         if writeDelay > 0 {
             Thread.sleep(forTimeInterval: writeDelay)
         }
@@ -189,8 +193,9 @@ struct RecordingActorTests {
 
         let recording = RecordingActor(recordingFolder: folder)
         let dispatcher = OrderedFragmentDispatcher()
-        await recording.prepareForNewSession()
-        await dispatcher.prepare(stream: false, record: true)
+        let signal = RecordingFileFailure()
+        await recording.prepareForNewSession(fileFailure: signal)
+        await dispatcher.prepare(stream: false, record: true, fileFailure: signal)
 
         await dispatcher.enqueue(Fragment(
             sequence: 1,
@@ -276,6 +281,52 @@ struct RecordingActorTests {
         await #expect(throws: RecordingError.self) {
             try await recording.finish()
         }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func stalledFileBoundsTheQueueByCountAndBytes(largeFragments: Bool) async throws {
+        let (entered, ready) = AsyncStream<Void>.makeStream()
+        let resume = DispatchSemaphore(value: 0)
+        let file = InjectedRecordingFile {
+            ready.yield()
+            ready.finish()
+            if resume.wait(timeout: .now() + 10) != .success { Issue.record("File stall timed out") }
+        }
+        let recording = RecordingActor(recordingFolder: FileManager.default.temporaryDirectory,
+                                       fileFactory: InjectedRecordingFileFactory(file: file))
+        let signal = RecordingFileFailure()
+        let dispatcher = OrderedFragmentDispatcher()
+        await recording.prepareForNewSession(fileFailure: signal)
+        await dispatcher.prepare(stream: false, record: true, fileFailure: signal)
+        let head = Task {
+            await dispatcher.enqueue(Fragment(sequence: 0, segment: Data([1]), duration: 0, type: .initialization),
+                                     recording: recording)
+        }
+        defer { resume.signal() }
+        for await _ in entered { break }
+        // Three 11 MiB fragments exceed the byte limit before the count limit.
+        let payload = Data(repeating: 2, count: largeFragments ? 11 * 1024 * 1024 : 65_536)
+        let capacity = largeFragments ? 2 : 4
+        for sequence in 1...100 {
+            await dispatcher.enqueue(Fragment(sequence: sequence, segment: payload, duration: 2), recording: recording)
+            if sequence == capacity { try signal.check() }
+            if sequence == capacity + 1 { #expect(throws: MediaEncodingError.self) { try signal.check() } }
+        }
+        resume.signal()
+        await head.value
+        try await dispatcher.finish()
+        await #expect(throws: MediaEncodingError.self) { try await recording.finish() }
+        #expect(file.data == Data([1]))
+        #expect(file.closeCount == 1)
+
+        let next = RecordingFileFailure()
+        await dispatcher.prepare(stream: false, record: true, fileFailure: next)
+        await recording.prepareForNewSession(fileFailure: next)
+        resume.signal()
+        await dispatcher.enqueue(Fragment(sequence: 0, segment: Data([3]), duration: 0, type: .initialization),
+                                 recording: recording)
+        try await recording.finish()
+        #expect(file.data == Data([1, 3]))
     }
 
     @Test func slowStorageAppliesBackpressureToFragmentDelivery() async throws {

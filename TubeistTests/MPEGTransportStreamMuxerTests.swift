@@ -232,6 +232,38 @@ struct MPEGTransportStreamMuxerTests {
         }
     }
 
+    @Test(arguments: [-1, 0, 1, 183, 184, 185])
+    func fullPacketRunsPreservePayloadAndWrapContinuityCounters(tail: Int) throws {
+        let initialization = try ISOBMFFReader().parseInitializationSegment(FMP4Fixture.initialization())
+        // A 14-byte PES header and 7-byte ADTS header precede the AAC payload.
+        let audioSize = 17 * 184 - 21 + tail
+        let audioBytes = (0..<audioSize).map { UInt8(truncatingIfNeeded: $0) }
+        let videoBytes = [UInt8(0x26), 0x01] + (0..<6_400).map { UInt8(truncatingIfNeeded: $0) }
+        let video = sample(trackID: 1, kind: .video, decodeTime: 0, presentationTime: 0,
+                           duration: 3_000, randomAccess: true, data: lengthPrefixedNAL(videoBytes))
+        let audio = sample(trackID: 2, kind: .audio, decodeTime: 0, presentationTime: 0,
+                           duration: 1_024, randomAccess: true, data: Data(audioBytes))
+        var muxer = MPEGTransportStreamMuxer()
+        let segment = try muxer.mux(ISOBMFFMediaSegment(sequenceNumber: 1, samples: [video, audio]),
+                                    initialization: initialization)
+        let packets = transportPackets(segment.data)
+        for (track, expected) in [(MPEGTransportStreamMuxer.videoPID, videoBytes),
+                                  (MPEGTransportStreamMuxer.audioPID, audioBytes)] {
+            let stream = packets.filter { pid(of: $0) == track }
+            try #require(stream.count > 16)
+            var bytes: [UInt8] = []
+            for (index, packet) in stream.enumerated() {
+                #expect(packet[0] == 0x47)
+                #expect(hasPayloadUnitStart(packet) == (index == 0))
+                #expect(packet[3] & 0x0f == UInt8(index % 16))
+                if index > 0 && index < stream.count - 1 { #expect(packet[3] & 0xf0 == 0x10) }
+                bytes += packet[payloadStart(of: packet)...]
+            }
+            #expect(bytes.suffix(expected.count).elementsEqual(expected))
+            if track == MPEGTransportStreamMuxer.audioPID { #expect(bytes.count == audioSize + 21) }
+        }
+    }
+
     @Test func repeatsProgramTablesAndHandlesPacketStuffingBoundaries() throws {
         let initialization = try ISOBMFFReader().parseInitializationSegment(FMP4Fixture.initialization())
         for audioSize in 1...184 {

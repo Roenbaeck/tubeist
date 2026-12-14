@@ -89,6 +89,16 @@ struct PreviousYouTubeStreamTests {
         #expect(app.youtubeStatus == "live")
     }
 
+    @Test func windDownCompletionWinsOverAnOlderRecheckForTheSameBroadcast() async {
+        let app = cachedLiveBroadcast()
+        let active = await PreviousYouTubeStream.isStillActive(appState: app) { _ in
+            app.youtubeStatus = "complete"
+            return "live"
+        }
+        #expect(!active)
+        #expect(app.youtubeStatus == "complete")
+    }
+
     @Test func newerStatusFromAnotherRefreshIsNotOverwritten() async {
         let app = cachedLiveBroadcast()
         let active = await PreviousYouTubeStream.isStillActive(appState: app) { _ in

@@ -734,7 +734,7 @@ final class YouTubeService {
     /// Waits between checks for a just-moved key; tests inject no wait.
     private let sleep: @Sendable (Duration) async throws -> Void
     private var authenticationSession: ASWebAuthenticationSession?
-    private var tokenRefreshTask: Task<String, Error>?
+    private var tokenRefresh: (scope: String, task: Task<String, Error>)?
 
     init(
         transport: any YouTubeAPITransport = URLSessionYouTubeAPITransport(),
@@ -926,8 +926,8 @@ final class YouTubeService {
     func signOut() -> Bool {
         authenticationSession?.cancel()
         authenticationSession = nil
-        tokenRefreshTask?.cancel()
-        tokenRefreshTask = nil
+        tokenRefresh?.task.cancel()
+        tokenRefresh = nil
         do {
             let scope = try? authorizationScope()
             try tokenStore.clearAuthorization()
@@ -959,11 +959,8 @@ final class YouTubeService {
         try parseAndStoreTokens(from: tokenData, operation: .exchangeCode)
     }
 
-    private func performAccessTokenRefresh() async throws -> String {
-        guard let refreshToken = tokenStore.refreshToken else {
-            throw YouTubeError.notSignedIn
-        }
-
+    private func performAccessTokenRefresh(refreshToken: String, scope: String) async throws -> String {
+        try Task.checkCancellation()
         let body: [String: String] = [
             "client_id": YOUTUBE_CLIENT_ID,
             "refresh_token": refreshToken,
@@ -971,6 +968,9 @@ final class YouTubeService {
         ]
 
         let tokenData = try await postForm(url: YOUTUBE_TOKEN_URL, body: body, operation: .refreshToken)
+        // Settings and status monitoring share the store, but own separate
+        // refresh tasks. Check the original grant in the same turn as the write.
+        try checkAuthorization(scope)
         try parseAndStoreTokens(from: tokenData, operation: .refreshToken)
         guard let token = tokenStore.accessToken else {
             throw YouTubeError.tokenRefreshFailed
@@ -979,22 +979,23 @@ final class YouTubeService {
     }
 
     private func refreshAccessToken() async throws -> String {
-        if let tokenRefreshTask {
-            return try await tokenRefreshTask.value
+        try Task.checkCancellation()
+        guard let refreshToken = tokenStore.refreshToken else { throw YouTubeError.notSignedIn }
+        let scope = YouTubeDiscoveryCache.scope(refreshToken: refreshToken)
+        let task: Task<String, Error>
+        if let pending = tokenRefresh, pending.scope == scope, !pending.task.isCancelled {
+            task = pending.task
+        } else {
+            tokenRefresh?.task.cancel()
+            task = Task { @MainActor in
+                try await self.performAccessTokenRefresh(refreshToken: refreshToken, scope: scope)
+            }
+            tokenRefresh = (scope, task)
         }
-
-        let task = Task { @MainActor in
-            try await self.performAccessTokenRefresh()
-        }
-        tokenRefreshTask = task
-        do {
-            let token = try await task.value
-            tokenRefreshTask = nil
-            return token
-        } catch {
-            tokenRefreshTask = nil
-            throw error
-        }
+        defer { if tokenRefresh?.task == task { tokenRefresh = nil } }
+        let token = try await task.value
+        try checkAuthorization(scope)
+        return token
     }
 
     private func parseAndStoreTokens(from data: Data, operation: YouTubeAPIOperation) throws {
@@ -1998,14 +1999,14 @@ final class YouTubeService {
             do { try await Task.sleep(until: deadline, clock: .continuous) }
             catch { return }
             completion.cancel()
-            self.tokenRefreshTask?.cancel()
+            self.tokenRefresh?.task.cancel()
         }
         defer { timeout.cancel() }
         try await withTaskCancellationHandler {
             try await completion.value
         } onCancel: {
             completion.cancel()
-            Task { @MainActor in self.tokenRefreshTask?.cancel() }
+            Task { @MainActor in self.tokenRefresh?.task.cancel() }
         }
     }
 
@@ -2625,6 +2626,8 @@ final class YouTubeService {
             do {
                 return try await requestExecutor.data(for: request, operation: operation)
             } catch YouTubeError.apiError(let statusCode, _) where statusCode == 401 && attempt == 0 {
+                // Never replay an old account's request using a new login.
+                guard tokenStore.accessToken == token else { throw YouTubeError.notSignedIn }
                 diagnostics.log("YouTube \(operation.rawValue): HTTP 401; refreshing authorization before one retry", .warning)
                 token = try await refreshAccessToken()
             }

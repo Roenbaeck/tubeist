@@ -509,7 +509,7 @@ final class Overlay: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
 
     func captureWebViewImageOrSchedule() {
-        guard isPageReady else { return }
+        guard isPageReady, !Settings.hideOverlays else { return }
         forceSnapshot = true
         captureSchedule.request()
         startCaptureWorkerIfNeeded()
@@ -536,6 +536,12 @@ final class Overlay: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                 catch { return }
             }
             guard isPageReady, !Task.isCancelled else { return }
+            // High-rate HTML overlays can schedule themselves indefinitely.
+            // Showing overlays again explicitly requests a fresh snapshot.
+            guard !Settings.hideOverlays else {
+                captureSchedule.reset()
+                return
+            }
             guard captureSchedule.begin(at: CACurrentMediaTime()) else { continue }
             await captureWebViewImage()
             captureSchedule.complete()
@@ -628,12 +634,19 @@ struct CombinedOverlay {
 actor OverlayBundler {
     public static let shared = OverlayBundler()
     private let overlayBundle = OverlayBundleActor()
+    private let publish: @Sendable (CombinedOverlay?) async -> Void
     private var isCombining = false
     private var needsCombination = false
     private var lastCombinationTime: TimeInterval?
     private var previousImages: [UIImage] = []
     private var cachedBounds: [ObjectIdentifier: (image: UIImage, box: CGRect?)] = [:]
     
+    init(publish: @escaping @Sendable (CombinedOverlay?) async -> Void = {
+        await FrameGrabber.shared.setCombinedOverlay($0)
+    }) {
+        self.publish = publish
+    }
+
     func addOverlay(url: URL, overlay: Overlay) async {
         await overlayBundle.addOverlay(url: url, overlay: overlay)
     }
@@ -648,17 +661,33 @@ actor OverlayBundler {
     nonisolated func removeAllOverlays() {
         Task {
             await overlayBundle.removeAllOverlays()
-            await FrameGrabber.shared.setCombinedOverlay(nil)
+            await clearCombinedOverlay()
         }
     }
     
     nonisolated func refreshCombinedImage() {
-        Task {
-            let overlays = await overlayBundle.getOverlays(in: savedOverlayOrder)
-            for overlay in overlays {
-                await overlay.captureWebViewImageOrSchedule()
-            }
+        Task { await refreshOverlays() }
+    }
+
+    private func refreshOverlays() async {
+        // A page waiting for a retry cannot produce a new snapshot. Clear the
+        // encoder directly, bypassing WebKit and the composition rate limiter.
+        if Settings.hideOverlays {
+            await clearCombinedOverlay()
+            return
         }
+        let overlays = await overlayBundle.getOverlays(in: savedOverlayOrder)
+        for overlay in overlays {
+            await overlay.captureWebViewImageOrSchedule()
+        }
+        // On Show, restore the last good images even if a page is still offline.
+        if previousImages.isEmpty { await combineOverlayImages() }
+    }
+
+    private func clearCombinedOverlay() async {
+        previousImages = []
+        cachedBounds = [:]
+        await publish(nil)
     }
 
     func reloadOverlays(in order: [URL]) async {
@@ -696,8 +725,7 @@ actor OverlayBundler {
 
     private func combineLatestOverlayImages() async {
         if Settings.hideOverlays {
-            previousImages = []
-            await FrameGrabber.shared.setCombinedOverlay(nil)
+            await clearCombinedOverlay()
             return
         }
         let order = savedOverlayOrder
@@ -710,10 +738,8 @@ actor OverlayBundler {
         // A Settings save may have changed the stack while snapshots were read.
         guard order == savedOverlayOrder else { return }
         if images.isEmpty {
-            previousImages = []
-            cachedBounds = [:]
             LOG("There are no images to combine", level: .debug)
-            await FrameGrabber.shared.setCombinedOverlay(nil)
+            await clearCombinedOverlay()
             return
         }
         guard images.count != previousImages.count || !zip(images, previousImages).allSatisfy({ $0 === $1 }) else { return }
@@ -742,8 +768,9 @@ actor OverlayBundler {
         }
         let combinedOverlay = CombinedOverlay(image: ciImage, boundingBoxes: boundingBoxes, coverage: coverage)
         guard order == savedOverlayOrder, !Settings.hideOverlays else { return }
-        await FrameGrabber.shared.setCombinedOverlay(combinedOverlay)
+        // A Hide can clear the cache while the renderer awaits a GPU upload.
         previousImages = images
+        await publish(combinedOverlay)
     }
 }
 

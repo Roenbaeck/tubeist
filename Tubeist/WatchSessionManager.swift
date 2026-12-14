@@ -27,12 +27,14 @@ final class WatchSessionManager: NSObject, WCSessionDelegate {
     private let isAppActive: @MainActor () -> Bool
     private var lifecycleObservers: [NSObjectProtocol] = []
 
-    private let startStream: (String) async throws -> Void
+    private let startStream: (StreamStartSnapshot) async throws -> Void
     private let previousYouTubeStreamIsActive: @MainActor (AppState) async -> Bool
 
     init(isAppActive: @escaping @MainActor () -> Bool = {
         UIApplication.shared.applicationState == .active
-    }, startStream: @escaping (String) async throws -> Void = { try await Streamer.shared.startStream(streamID: $0) },
+    }, startStream: @escaping (StreamStartSnapshot) async throws -> Void = { snapshot in
+        try await Streamer.shared.startStream(streamID: Streamer.makeStreamID(), snapshot: snapshot)
+    },
          previousYouTubeStreamIsActive: @escaping @MainActor (AppState) async -> Bool = { appState in
         await PreviousYouTubeStream.isStillActive(appState: appState) { broadcastID in
             try await YouTubeService(diagnostics: YouTubeDiagnostics().forStatusMonitoring())
@@ -206,7 +208,7 @@ final class WatchSessionManager: NSObject, WCSessionDelegate {
             guard sessionID == currentID else { return .failure("Session changed; wait for the Watch to update") }
         }
         switch command {
-        case .start: return await handleStart(appState: appState)
+        case .start: return await handleStart(appState: appState, snapshot: .init(previousSessionID: sessionID))
         case .stop: return await handleStop(appState: appState)
         case .saveHighlight: return await handleSaveHighlight(appState: appState)
         }
@@ -225,7 +227,10 @@ final class WatchSessionManager: NSObject, WCSessionDelegate {
     /// phone's own UI button follows the same fire-and-forget shape; the
     /// Watch learns the real outcome from the periodic WatchStateSnapshot
     /// push (phase) instead of the message reply.
-    private func handleStart(appState: AppState) async -> WatchCommandReply {
+    private func handleStart(appState: AppState, snapshot: StreamStartSnapshot) async -> WatchCommandReply {
+        guard snapshot.matches(appState) else {
+            return .failure(StreamStartError.sessionChanged.localizedDescription)
+        }
         guard !appState.streamKeySetup.isActive else {
             return .failure(StreamStartError.keySetupInProgress.localizedDescription)
         }
@@ -239,12 +244,14 @@ final class WatchSessionManager: NSObject, WCSessionDelegate {
         if appState.isWaitingForPreviousYouTubeStream, await previousYouTubeStreamIsActive(appState) {
             return .failure("YouTube is still finishing the previous stream")
         }
-        let streamID = Streamer.makeStreamID()
+        guard snapshot.matches(appState) else {
+            return .failure(StreamStartError.sessionChanged.localizedDescription)
+        }
         Task {
-            guard isAppActive(), !appState.soonGoingToBackground, !appState.isSettingsPresented,
+            guard snapshot.matches(appState), isAppActive(), !appState.soonGoingToBackground, !appState.isSettingsPresented,
                   !appState.streamKeySetup.isActive else { return }
             do {
-                try await startStream(streamID)
+                try await startStream(snapshot)
             } catch YouTubeError.keyConflict(let conflict) {
                 // The fix needs a decision; that happens on the phone.
                 appState.activeAlert = conflict.watchMessage

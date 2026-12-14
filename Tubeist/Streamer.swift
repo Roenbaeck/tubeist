@@ -88,6 +88,16 @@ extension StreamSessionState {
     }
 }
 
+/// A Watch Start refers to the last session it saw, including nil before
+/// the first Start. Another session may start and finish while it waits.
+struct StreamStartSnapshot: Sendable {
+    let previousSessionID: UUID?
+
+    @MainActor func matches(_ appState: AppState) -> Bool {
+        !appState.isStreamSessionRunning && appState.activitySession?.id == previousSessionID
+    }
+}
+
 struct StreamOutputPlan: Sendable, Equatable {
     let streamsToYouTube: Bool
     let recordsLocally: Bool
@@ -198,15 +208,21 @@ actor StreamingActor {
         }
     }
 
-    func beginPreparing(sessionID: UUID = UUID()) async throws {
+    func beginPreparing(sessionID: UUID = UUID(), snapshot: StreamStartSnapshot? = nil) async throws {
         switch state {
         case .idle, .failed:
             let previousState = state
+            // requestStop can re-enter while the main actor publishes Preparing.
+            stopRequestedDuringPreparation = false
+            cancelPreflight = nil
             state = .preparing
             let appState = self.appState
             // Reserve the media pipeline and check Settings in the same UI
             // turn, closing the race between a queued Watch Start and the gear.
             let rejection: StreamStartError? = await MainActor.run {
+                if let snapshot {
+                    guard let appState, snapshot.matches(appState) else { return .sessionChanged }
+                }
                 if appState?.streamKeySetup.isActive == true { return .keySetupInProgress }
                 if appState?.isSettingsPresented == true { return .settingsPresented }
                 appState?.setStreamSessionState(.preparing)
@@ -214,6 +230,7 @@ actor StreamingActor {
             }
             if let rejection {
                 state = previousState
+                stopRequestedDuringPreparation = false
                 throw rejection
             }
             self.sessionID = sessionID
@@ -221,8 +238,6 @@ actor StreamingActor {
             youTubeCompletionTarget = nil
             youTubeHealthTarget = nil
             youTubeUploadFailure = nil
-            stopRequestedDuringPreparation = false
-            cancelPreflight = nil
         case .preparing, .live, .stopping:
             throw StreamSessionError.sessionBusy(state)
         }
@@ -566,9 +581,9 @@ final class Streamer: Sendable {
             LOG("Background capture and preview suspended", level: .debug)
         }
     }
-    func startStream(streamID: String) async throws {
+    func startStream(streamID: String, snapshot: StreamStartSnapshot? = nil) async throws {
         try await commandQueue.run { [self] in
-            try await performStart(streamID: streamID)
+            try await performStart(streamID: streamID, snapshot: snapshot)
         }
     }
 
@@ -662,10 +677,10 @@ final class Streamer: Sendable {
         }
     }
 
-    private func performStart(streamID: String) async throws {
+    private func performStart(streamID: String, snapshot: StreamStartSnapshot?) async throws {
         guard await !streamingActor.isSettingsPresented() else { throw StreamStartError.settingsPresented }
         let sessionID = UUID()
-        try await streamingActor.beginPreparing(sessionID: sessionID)
+        try await streamingActor.beginPreparing(sessionID: sessionID, snapshot: snapshot)
         var packagingStarted = false
         var videoStarted = false
         var outputStarted = false
@@ -680,6 +695,7 @@ final class Streamer: Sendable {
                 highlightsEnabled: Settings.highlightsEnabled
             )
             await streamingActor.setOutputPlan(outputPlan)
+            try await streamingActor.throwIfStopRequested()
             // YouTube preflight can take many seconds. Run it as a task a Stop
             // request can cancel; YouTubeService propagates the cancellation.
             let preflight = Task { [self, outputPreflight] in
@@ -1090,6 +1106,7 @@ enum StreamStartError: LocalizedError, Equatable {
     case noOutputSelected
     case endingTestRequiresSignIn
     case settingsPresented
+    case sessionChanged
     case stoppedDuringPreparation
 
     var errorDescription: String? {
@@ -1099,6 +1116,7 @@ enum StreamStartError: LocalizedError, Equatable {
         case .noOutputSelected: "Enable YouTube streaming, local recording, or both"
         case .endingTestRequiresSignIn: "Sign in to YouTube before using the stream ending test, or turn the test off in Settings"
         case .settingsPresented: "Close Settings on your iPhone before starting"
+        case .sessionChanged: "Session changed. Wait for the Watch to update"
         case .stoppedDuringPreparation: "Start was cancelled by Stop"
         }
     }

@@ -27,7 +27,8 @@ enum PreviousYouTubeStream {
         timeout: Duration = recheckTimeout,
         fetchStatus: @escaping @MainActor (String) async throws -> String?
     ) async -> Bool {
-        guard blocksStart(appState.youtubeStatus) else { return false }
+        let cachedStatus = appState.youtubeStatus
+        guard blocksStart(cachedStatus) else { return false }
         // Without the broadcast the status describes, there is nothing to recheck.
         guard let broadcastID = appState.youtubeBroadcastId else { return true }
         let sessionState = appState.streamSessionState
@@ -35,7 +36,9 @@ enum PreviousYouTubeStream {
             LOG("Could not recheck the previous YouTube broadcast; Start's preflight will check it", level: .debug)
             return false
         }
-        guard appState.youtubeBroadcastId == broadcastID, appState.streamSessionState == sessionState else {
+        // The wind-down poll may have confirmed completion for this same ID.
+        guard appState.youtubeBroadcastId == broadcastID, appState.streamSessionState == sessionState,
+              appState.youtubeStatus == cachedStatus else {
             return blocksStart(appState.youtubeStatus)
         }
         appState.youtubeStatus = status

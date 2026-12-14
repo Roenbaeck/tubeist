@@ -4,6 +4,11 @@ import UIKit
 import WebKit
 @testable import Tubeist
 
+private actor OverlayOutput {
+    private(set) var hasImage = false
+    func publish(_ overlay: CombinedOverlay?) { hasImage = overlay != nil }
+}
+
 @MainActor
 @Suite(.serialized)
 struct OverlayRecoveryTests {
@@ -589,6 +594,41 @@ struct OverlayRecoveryTests {
         try await waitUntil { server.requests.count >= 2 && !webView.isLoading }
         #expect(overlay.getOverlayImage() === goodSnapshot)
         #expect(try await webView.evaluateJavaScript("document.title") as? String == "Good overlay")
+    }
+
+    @Test func hideAndShowReachTheEncoderWhileTheOnlyOverlayIsOffline() async throws {
+        let server = try OverlayHTTPTestServer(replies: [.html("On air"), .status(503)])
+        try await server.start()
+        defer { server.stop() }
+        let hidden = Settings.hideOverlays
+        let saved = Settings.overlaysData
+        defer {
+            Settings.hideOverlays = hidden
+            Settings.overlaysData = saved
+        }
+        Settings.hideOverlays = false
+        Settings.overlaysData = try JSONEncoder().encode([OverlaySetting(url: server.url.absoluteString)])
+        let output = OverlayOutput()
+        let bundler = OverlayBundler { await output.publish($0) }
+        let policy = OverlayRetryPolicy(initialDelay: 30, maximumDelay: 30, requestTimeout: 10)
+        let overlay = Overlay(url: server.url, bundler: bundler, retryPolicy: policy)
+        await bundler.addOverlay(url: server.url, overlay: overlay)
+        let webView = overlay.createWebView(width: 320, height: 180)
+        let window = display(webView)
+        defer { window.isHidden = true; overlay.prepareForRemoval(); bundler.removeOverlay(url: server.url) }
+        try await waitForInitialSnapshot(of: overlay)
+        try await waitUntil { await output.hasImage }
+        overlay.reload()
+        try await waitUntil { server.requests.count == 2 && !webView.isLoading }
+        #expect(await output.hasImage)
+
+        Settings.hideOverlays = true
+        bundler.refreshCombinedImage()
+        try await waitUntil(timeout: .seconds(2)) { await !output.hasImage }
+        Settings.hideOverlays = false
+        bundler.refreshCombinedImage()
+        try await waitUntil { await output.hasImage }
+        #expect(server.requests.count == 2)
     }
 
     @Test func explicitRefreshReloadsAllAppliedOverlaysIncludingHealthyPages() async throws {
