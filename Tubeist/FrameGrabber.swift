@@ -9,7 +9,7 @@ import AVFoundation
 import CoreImage
 import Metal
 
-// this is not 1-1 with the Metal struct, since textures are set differently
+// Keep the field order in sync with KernelArguments in Kernels.metal.
 struct KernelArguments {
     var strength: Float = 0
     var frame: UInt32 = 0
@@ -17,6 +17,9 @@ struct KernelArguments {
     var threadgroupHeight: UInt32 = 0
     var widthRatio: UInt32 = 1
     var heightRatio: UInt32 = 1
+    var videoRange: UInt32 = 0
+    var matrixKr: Float = 0.2627
+    var matrixKb: Float = 0.0593
 }
 
 struct KernelSettings {
@@ -147,6 +150,7 @@ private actor FrameTinkerer {
     private var chromaTexture: CVMetalTexture?
     private var vhsSourceY: MTLTexture?
     private var vhsSourceCbCr: MTLTexture?
+    private var afterglowSource = AfterglowSource()
     private var loggedDiagnostics: Set<String> = []
 
     // overlay imprinting
@@ -187,6 +191,7 @@ private actor FrameTinkerer {
     }
     func refreshStyle() {
         let selectedStyle = Settings.style
+        if selectedStyle != AFTERGLOW_STYLE { afterglowSource = AfterglowSource() }
         guard let selectedStyle, selectedStyle != NO_STYLE else {
             style = nil
             vhsSourceY = nil
@@ -337,6 +342,7 @@ private actor FrameTinkerer {
     
     func reset() {
         measureTextures = true
+        afterglowSource = AfterglowSource()
         currentPresentationTimestamp = nil
         frameNumber = 0
         threadsPerGrid = MTLSize(
@@ -561,6 +567,15 @@ private actor FrameTinkerer {
         logOnce(key: "texture-failure", message: message)
     }
 
+    private func prepareAfterglow(commandBuffer: MTLCommandBuffer) -> Bool {
+        guard let lumaTexture, let y = CVMetalTextureGetTexture(lumaTexture),
+              afterglowSource.prepare(from: y, commandBuffer: commandBuffer) else {
+            logOnce(key: "afterglow-source", message: "Could not prepare Afterglow lighting")
+            return false
+        }
+        return true
+    }
+
     private func prepareVHS(commandBuffer: MTLCommandBuffer) -> Bool {
         guard let metalDevice, let lumaTexture, let chromaTexture,
               let y = CVMetalTextureGetTexture(lumaTexture),
@@ -611,7 +626,13 @@ private actor FrameTinkerer {
         argsPointer.pointee.strength = strength
         argsPointer.pointee.frame = frameNumber
 
-        if kernel == "VHS" {
+        if kernel == AFTERGLOW_STYLE {
+            guard let source = afterglowSource.texture else { return }
+            argsPointer.pointee.videoRange = imprintArguments.videoRange
+            argsPointer.pointee.matrixKr = imprintArguments.matrixKr
+            argsPointer.pointee.matrixKb = imprintArguments.matrixKb
+            encoder.setTexture(source, index: 2)
+        } else if kernel == "VHS" {
             guard let vhsSourceY, let vhsSourceCbCr else { return }
             encoder.setTexture(vhsSourceY, index: 2)
             encoder.setTexture(vhsSourceCbCr, index: 3)
@@ -656,15 +677,18 @@ private actor FrameTinkerer {
         currentPresentationTimestamp = sampleBuffer.presentationTimeStamp
         nonisolated(unsafe) let sendableSampleBuffer = sampleBuffer // removes the need for @preconcurrency
         if grabbingFrames {
-            if style != nil || effect != nil || overlayTexture != nil {
+            // Afterglow's midpoint is a true bypass, including its source copy.
+            let activeStyle = style == AFTERGLOW_STYLE && styleStrength == 0 ? nil : style
+            if activeStyle != nil || effect != nil || overlayTexture != nil {
                 frameNumber += 1
                 frameNumber %= 600 // restart counter every 600 frames
                 if createTextures(from: sendableSampleBuffer) {
                     if let commandBuffer = commandQueue?.makeCommandBuffer() {
                         var styleReady = true
-                        if style == "VHS" { styleReady = prepareVHS(commandBuffer: commandBuffer) }
+                        if activeStyle == "VHS" { styleReady = prepareVHS(commandBuffer: commandBuffer) }
+                        if activeStyle == AFTERGLOW_STYLE { styleReady = prepareAfterglow(commandBuffer: commandBuffer) }
                         if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                            if let style, styleReady {
+                            if let style = activeStyle, styleReady {
                                 apply(kernel: style, strength: styleStrength, encoder: encoder)
                             }
                             if let effect {

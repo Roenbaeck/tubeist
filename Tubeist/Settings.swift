@@ -2248,12 +2248,10 @@ final class Settings: Sendable {
     }
     static var style: String? {
         get {
-            if let style = UserDefaults.standard.string(forKey: "Style"),
-               style != NO_STYLE,
-               AVAILABLE_STYLES.contains(style) {
-                return style
-            }
-            return nil
+            guard let style = UserDefaults.standard.string(forKey: "Style"), style != NO_STYLE else { return nil }
+            // Keep the selected style across upgrades that replaced Space.
+            if style == "Space" { return AFTERGLOW_STYLE }
+            return AVAILABLE_STYLES.contains(style) ? style : nil
         }
         set {
             if newValue == NO_STYLE {

@@ -120,6 +120,8 @@ Tubeist derives a bitrate ladder from the selected preset. It reduces quality wh
 
 Web overlays can add live graphics and information to the encoded output. Tubeist also includes visual styles and effects that can be combined with overlays while recording or streaming. Some styles and effects are available through an in-app purchase.
 
+**Afterglow** replaces Space in the Style menu. Use the ST slider to light up the edges of the scene in cyan and pink above zero, or give bright areas a warm glow with teal shadows below zero. At zero, the style leaves the picture unchanged. The selected effect and overlays still apply.
+
 In Settings, overlays are listed from front to back: the top row appears above the others in both INPUT and OUTPUT. New overlays start on top. Tap **Reorder overlays** in the Overlays section, drag the handles, and tap **Done**, then **Save** to apply the order. **Cancel** in Settings discards the draft changes.
 
 ### Nearby overlays

@@ -8,6 +8,9 @@ struct Arguments {
     var threadgroupHeight: UInt32 = 32
     var widthRatio: UInt32 = 2
     var heightRatio: UInt32 = 2
+    var videoRange: UInt32 = 0
+    var matrixKr: Float = 0.2627
+    var matrixKb: Float = 0.0593
 }
 let root = CommandLine.arguments[1]
 let device = MTLCreateSystemDefaultDevice()!

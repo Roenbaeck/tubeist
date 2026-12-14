@@ -9,7 +9,17 @@ struct KernelArguments {
     uint threadgroupHeight;
     uint widthRatio;
     uint heightRatio;
+    uint videoRange;
+    float matrixKr;
+    float matrixKb;
 };
+
+float quantize10Bit(float value) {
+    // CVPixelBuffer stores ten-bit codes in the high bits of each 16-bit word.
+    // Round before storing: leaving fractional codes in the low bits biases
+    // the subsequent ten-bit read toward darker values.
+    return clamp(round(value * (65535.0 / 64.0)), 0.0, 1023.0) * (64.0 / 65535.0);
+}
 
 /* -------------=============== STYLES ===============------------- */
 kernel void film(constant KernelArguments &args [[buffer(0)]],
@@ -57,20 +67,92 @@ kernel void blackbright(constant KernelArguments &args [[buffer(0)]],
     }
 }
 
-kernel void space(constant KernelArguments &args [[buffer(0)]],
-                  texture2d<float, access::read_write> yTexture [[texture(0)]],
-                  texture2d<float, access::read_write> cbcrTexture [[texture(1)]],
-                  uint2 gid [[thread_position_in_grid]]) {
-    if ((gid.x % args.widthRatio == 0) && (gid.y % args.heightRatio == 0)) {
-        uint2 cbcrGid = gid / uint2(args.widthRatio, args.heightRatio);
-        float4 chroma = cbcrTexture.read(cbcrGid);
-        
-        float cb = chroma.r;
-        float cr = chroma.g;
-        float newCr = mix(1.0 - cb, 1.0 - cr, args.strength);
-        float newCb = mix(1.0 - cr, 1.0 - cb, args.strength);
-        
-        cbcrTexture.write(float4(newCb, newCr, 0, 0), cbcrGid);
+// Afterglow uses the same scene at two scales. Narrow gradients trace the
+// contours and broader gradients light nearby surfaces. Sampling named mip
+// levels keeps the glow radius proportional to the frame height.
+constexpr sampler glowSampler(coord::normalized, address::clamp_to_edge,
+                              filter::linear, mip_filter::linear);
+
+float glowGradient(texture2d<float, access::sample> source, float2 uv,
+                   float2 radius, float lod) {
+    float2 dx(radius.x, 0.0);
+    float2 dy(0.0, radius.y);
+    float x = source.sample(glowSampler, uv + dx, level(lod)).r
+            - source.sample(glowSampler, uv - dx, level(lod)).r;
+    float y = source.sample(glowSampler, uv + dy, level(lod)).r
+            - source.sample(glowSampler, uv - dy, level(lod)).r;
+    return length(float2(x, y));
+}
+
+kernel void afterglow(constant KernelArguments &args [[buffer(0)]],
+                      texture2d<float, access::write> yTexture [[texture(0)]],
+                      texture2d<float, access::read_write> cbcrTexture [[texture(1)]],
+                      texture2d<float, access::sample> source [[texture(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    float amount = saturate(abs(args.strength));
+    if (amount == 0.0) return;
+
+    // Work in normalized camera signal values, preserving the frame's packing.
+    float yScale = (args.videoRange ? 876.0 : 1023.0) * (64.0 / 65535.0);
+    float yOffset = args.videoRange ? 4096.0 / 65535.0 : 0.0;
+    float2 size(source.get_width(), source.get_height());
+    float2 uv = (float2(gid) + 0.5) / size;
+    float scale = size.y / 1080.0;
+    float lod = log2(scale);
+    float original = source.read(gid).r;
+    float y = saturate((original - yOffset) / yScale);
+    float local = (source.sample(glowSampler, uv, level(lod + 2.35)).r - yOffset) / yScale;
+    float ambient = (source.sample(glowSampler, uv, level(lod + 4.5)).r - yOffset) / yScale;
+
+    float3 rgb;
+    float keepChroma;
+    if (args.strength > 0.0) {
+        // Suppress fine camera noise before lighting the edges. Color follows
+        // the scene's illumination across a gentle cyan-to-pink gradient.
+        float2 radius = 1.75 * scale / size;
+        float detail = glowGradient(source, uv, radius, lod + 0.68) / yScale;
+        float broad = glowGradient(source, uv, radius * 3.2, lod + 2.7) / yScale;
+        float core = smoothstep(0.075, 0.36, detail + 0.36 * abs(y - local));
+        float halo = 0.40 * smoothstep(0.02, 0.38, broad)
+                   + 0.27 * smoothstep(0.015, 0.25, abs(local - ambient));
+        float tint = smoothstep(0.15, 0.84, 0.17 + 0.54 * uv.x + 0.28 * sin(7.0 * uv.x + 2.6 * uv.y)
+                                 + 0.75 * (ambient - 0.31) + 0.35 * (uv.y - 0.5));
+        float3 lamp = mix(float3(0.0, 0.88, 1.0), float3(1.0, 0.045, 0.36), tint);
+        lamp.b += 1.65 * tint * (1.0 - tint);
+
+        float3 base = float3(0.006, 0.005, 0.028) + float3(0.22, 0.30, 0.53) * y * y
+                    + float3(0.12, 0.12, 0.26) * y + float3(0.56, 0.64, 0.52) * smoothstep(0.5, 0.96, y);
+        rgb = base + (1.0 - base) * lamp * (0.78 * core + halo) + 0.14 * core * core;
+        keepChroma = 0.35 * (1.0 - core);
+    } else {
+        // Warm light spills from bright areas into darker neighbours. Keep
+        // the original color and roll the grade off at black and white.
+        float3 tone = mix(float3(-0.085, 0.015, 0.065), float3(0.20, 0.04, -0.096),
+                          smoothstep(0.13, 0.68, y));
+        float bloom = max(0.0, ambient - y) * smoothstep(0.15, 0.66, ambient)
+                    + 0.5 * max(0.0, local - y);
+        rgb = float3(mix(y, smoothstep(0.02, 0.94, y), 0.34));
+        rgb += tone * smoothstep(0.0, 0.22, y) * (1.0 - smoothstep(0.58, 1.0, y));
+        rgb += float3(1.0, 0.48, 0.17) * bloom;
+        keepChroma = 0.92;
+    }
+
+    rgb = saturate(rgb);
+    float kr = args.matrixKr, kb = args.matrixKb;
+    float luma = dot(rgb, float3(kr, 1.0 - kr - kb, kb));
+    yTexture.write(quantize10Bit(mix(original, yOffset + yScale * luma, amount)), gid);
+
+    // One writer per shared chroma sample for both 4:2:0 and 4:2:2.
+    uint2 ratio(args.widthRatio, args.heightRatio);
+    if (all(gid % ratio == uint2(0))) {
+        uint2 pos = gid / ratio;
+        float center = 32768.0 / 65535.0;
+        float cScale = (args.videoRange ? 896.0 : 1022.0) * (64.0 / 65535.0);
+        float2 input = cbcrTexture.read(pos).rg;
+        float2 tint = (rgb.br - luma) / (2.0 * (1.0 - float2(kb, kr)));
+        float2 output = center + tint * cScale + (input - center) * keepChroma;
+        output = mix(input, clamp(output, center - 0.5 * cScale, center + 0.5 * cScale), amount);
+        cbcrTexture.write(float4(quantize10Bit(output.x), quantize10Bit(output.y), 0, 0), pos);
     }
 }
 
@@ -804,13 +886,6 @@ struct ImprintArguments {
     float matrixKb;
 };
 
-float quantizeImprintSample(float value) {
-    // CVPixelBuffer stores ten-bit codes in the high bits of each 16-bit word.
-    // Round before storing: leaving fractional codes in the low bits biases
-    // the subsequent ten-bit read toward darker values.
-    return clamp(round(value * (65535.0 / 64.0)), 0.0, 1023.0) * (64.0 / 65535.0);
-}
-
 float imprintHLGDecode(float value) {
     float x = abs(value);
     float linear = x <= 0.5 ? x * x / 3.0
@@ -924,7 +999,7 @@ kernel void imprint(constant ImprintArguments &args [[buffer(0)]],
                 result = imprintWebRGBToHLG(alpha * foreground + (1.0 - alpha) * background);
             }
             float resultY = dot(result, float3(kr, kg, kb));
-            yTexture.write(quantizeImprintSample(resultY * lumaScale + lumaOffset), pos);
+            yTexture.write(quantize10Bit(resultY * lumaScale + lumaOffset), pos);
             float2 resultChroma = float2((result.b - resultY) / cbToB, (result.r - resultY) / crToR);
             chromaDelta += resultChroma - chroma;
             changed = true;
@@ -935,7 +1010,7 @@ kernel void imprint(constant ImprintArguments &args [[buffer(0)]],
         // is never rewritten; uncovered luma within a boundary block is retained.
         float2 result = originalChroma + chromaDelta * (chromaScale / float(count));
         cbcrTexture.write(float4(
-            quantizeImprintSample(result.x), quantizeImprintSample(result.y), 0, 0), cbcrPos);
+            quantize10Bit(result.x), quantize10Bit(result.y), 0, 0), cbcrPos);
     }
 }
 
