@@ -152,6 +152,7 @@ actor FrameTinkerer {
     private var vhsSourceCbCr: MTLTexture?
     private var afterglowSource = AfterglowSource()
     private var grader: AppleLogGrader?
+    private var appleLogLUT: AppleLogLUT = .natural
     private nonisolated let gradingDrops = CaptureDropCounter()
     nonisolated func resetGradingDropCount() { gradingDrops.reset() }
     nonisolated func gradingDropCount() -> Int { gradingDrops.count() }
@@ -187,12 +188,17 @@ actor FrameTinkerer {
     func prepareHDR(_ mode: HDRCaptureMode) throws {
         if mode == .native {
             grader = nil
-        } else if grader?.mode != mode {
-            guard let library, let textureCache else {
+        } else if grader == nil {
+            guard let library, let textureCache, commandQueue != nil else {
                 throw CaptureSetupError.configuration("Apple Log requires Metal")
             }
-            grader = try AppleLogGrader(mode: mode, library: library, cache: textureCache)
+            grader = try AppleLogGrader(library: library, cache: textureCache)
+            appleLogLUT = Settings.appleLogLUT
         }
+    }
+
+    func setAppleLogLUT(_ lut: AppleLogLUT) {
+        appleLogLUT = lut
     }
 
     func start() {
@@ -692,7 +698,7 @@ actor FrameTinkerer {
             var gradedPlanes: MetalVideoPlanes?
             if let grader {
                 do {
-                    let graded = try grader.encode(input.value, into: commands)
+                    let graded = try grader.encode(input.value, lut: appleLogLUT, into: commands)
                     gradedPlanes = graded.planes
                     output = SendableSampleBuffer(value: graded.sample, receivedAt: input.receivedAt, sessionID: input.sessionID)
                 } catch {
@@ -724,6 +730,7 @@ actor FrameTinkerer {
                 commands.commit()
             }
             guard completed || gradedPlanes == nil else {
+                grader?.invalidateLUT()
                 dropLogFrame("GPU failed to convert Apple Log to HLG")
                 return nil
             }
@@ -761,6 +768,10 @@ final class FrameGrabber: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func prepareHDR(_ mode: HDRCaptureMode) async throws {
         try await frameTinkerer.prepareHDR(mode)
+    }
+
+    func refreshAppleLogLUT() async {
+        await frameTinkerer.setAppleLogLUT(Settings.appleLogLUT)
     }
 
     func resetTinkerer() async {

@@ -65,38 +65,47 @@ struct StabilizationControlsPanel: View {
 struct StylingControlsPanel: View {
     @Binding var style: String
     @Binding var effect: String
+    let lut: Binding<AppleLogLUT>?
 
     var body: some View {
         CapturePanel {
             CaptureChoiceRow("Style", selection: $style, choices: AVAILABLE_STYLES)
             Divider().overlay(.white.opacity(0.15))
             CaptureChoiceRow("Effect", selection: $effect, choices: AVAILABLE_EFFECTS)
+            if let lut {
+                Divider().overlay(.white.opacity(0.15))
+                CaptureChoiceRow("LUT", selection: lut, choices: AppleLogLUT.allCases, label: \.title)
+                    .accessibilityIdentifier("apple-log-lut")
+            }
         }
     }
 }
 
-struct CaptureChoiceRow: View {
+struct CaptureChoiceRow<Choice: Hashable>: View {
     let title: String
-    @Binding var selection: String
-    let choices: [String]
+    @Binding var selection: Choice
+    let choices: [Choice]
+    let label: (Choice) -> String
 
-    init(_ title: String, selection: Binding<String>, choices: [String]) {
+    init(_ title: String, selection: Binding<Choice>, choices: [Choice],
+         label: @escaping (Choice) -> String = { String(describing: $0) }) {
         self.title = title
         self._selection = selection
         self.choices = choices
+        self.label = label
     }
 
     var body: some View {
         CaptureControlRow(title) {
             Menu {
                 Picker(title, selection: $selection) {
-                    ForEach(choices, id: \.self) { Text($0).tag($0) }
+                    ForEach(choices, id: \.self) { Text(label($0)).tag($0) }
                 }
             } label: {
-                CaptureMenuLabel(title: selection)
+                CaptureMenuLabel(title: label(selection))
             }
             .accessibilityLabel("\(title) Selection")
-            .accessibilityValue(selection)
+            .accessibilityValue(label(selection))
         }
     }
 }

@@ -19,6 +19,10 @@ final class PurchaseEntitlements {
         self.productIDs = productIDs
     }
 
+    var hasStyling: Bool {
+        YOU_HAVE_IT_ALL || productIDs.contains(Purchaser.stylingProductID)
+    }
+
     func beginVerification() -> UUID {
         let id = UUID()
         verificationID = id
@@ -56,7 +60,8 @@ actor Purchaser {
         }
     }
     
-    private let productIdentifiers: Set<String> = ["tubeist_lifetime_styling"]
+    static let stylingProductID = "tubeist_lifetime_styling"
+    private let productIdentifiers: Set<String> = [Purchaser.stylingProductID]
     private(set) var availableProducts: [Product] = []
     
     // Keep track of purchased product IDs
@@ -64,10 +69,7 @@ actor Purchaser {
         productIDs: Set(UserDefaults.standard.stringArray(forKey: "purchased_products") ?? [])
     )
     
-    @MainActor
-    func isProductPurchased(_ productID: String) -> Bool {
-        YOU_HAVE_IT_ALL || Self.entitlements.productIDs.contains(productID)
-    }
+    @MainActor var hasStyling: Bool { Self.entitlements.hasStyling }
     
     // Verify past purchases on app launch
     @MainActor
@@ -120,12 +122,15 @@ actor Purchaser {
         resetStylingIfUnentitled()
     }
 
-    /// After a refund or revocation the styling button is locked, so a saved
-    /// paid style or effect could otherwise never be turned off again.
+    /// Keep the last LUT for a future unlock, but don't leave any paid
+    /// processing enabled when its controls become unavailable.
     @MainActor
     private func resetStylingIfUnentitled() {
-        guard !isProductPurchased("tubeist_lifetime_styling"),
-              Settings.style != nil || Settings.effect != nil else { return }
+        guard !hasStyling else { return }
+        if Settings.preferredHDRCaptureMode == .appleLog {
+            Settings.hdrCaptureMode = .native
+        }
+        guard Settings.style != nil || Settings.effect != nil else { return }
         LOG("Styling is no longer purchased; turning off the selected style and effect", level: .info)
         Settings.style = NO_STYLE
         Settings.effect = NO_EFFECT

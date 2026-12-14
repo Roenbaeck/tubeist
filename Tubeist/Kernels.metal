@@ -1080,34 +1080,88 @@ float3 appleLogScene(float3 signal) {
     return max(select(toe, logPart, signal >= transition), 0.0);
 }
 
-float3 gradeAppleLog(float3 signal, bool cinematic) {
+// Keep this layout in sync with AppleLogGrade in AppleLogGrader.swift.
+struct AppleLogGrade {
+    float contrast, lift, knee, rolloff;
+    float3 saturation;
+    float3 shadows, midtones, highlights;
+    float3 reds, greens, blues;
+};
+
+float3 gradeAppleLog(float3 signal, constant AppleLogGrade &grade) {
     float3 scene = appleLogScene(signal);
-    if (cinematic) {
-        // Pivot contrast at 18% gray. Keep neutral colors neutral and add
-        // a little saturation before the highlights start to compress.
-        float luma = dot(scene, imprintLumaWeights);
-        scene = max(mix(float3(luma), scene, 1.09), 0.0);
-        scene *= 1.0 + 0.14 * (luma - 0.18) / (luma + 0.09);
-    }
+    float y = dot(scene, imprintLumaWeights);
+
+    // Smooth exposure zones. Fade split toning out of specular whites.
+    float shadows = 1.0 - smoothstep(0.01, 0.22, y);
+    float highlights = smoothstep(0.28, 1.4, y);
+    float mids = 1.0 - shadows - highlights;
+    float3 tint = shadows * grade.shadows + mids * grade.midtones + highlights * grade.highlights;
+    float3 dominant = max(scene - max(scene.yzx, scene.zxy), 0.0);
+    float3 color = scene + dominant.r * grade.reds + dominant.g * grade.greens + dominant.b * grade.blues;
+    color *= 1.0 + tint * (1.0 - smoothstep(0.85, 5.0, y));
+    color *= y / max(dot(color, imprintLumaWeights), 1e-8);
+
+    // Ease extra saturation out as the weakest channel approaches black.
+    // This keeps bright signs and strongly colored fabric from clipping.
+    float sat = dot(float3(shadows, mids, highlights), grade.saturation);
+    float room = min(color.r, min(color.g, color.b)) / max(y, 1e-8);
+    sat = min(sat, 1.0) + max(sat - 1.0, 0.0) * room;
+    color = mix(float3(y), color, sat);
+
+    // Pivot at middle gray and compress channels together to preserve hue.
     // Natural places unit reflectance at 75% HLG (~203 nit diffuse white).
-    // Compress all channels together to preserve hue in saturated lights.
-    float3 light = 0.26496 * scene;
+    float gain = 1.0 + grade.contrast * (y - 0.18) / (y + 0.12);
+    float3 light = 0.26496 * (color * gain + grade.lift);
     float peak = max(light.r, max(light.g, light.b));
-    float knee = cinematic ? 0.17 : 0.26496;
-    if (peak > knee) {
-        float excess = peak - knee;
-        float rolled = knee + excess / (1.0 + (cinematic ? 0.98 : 1.04) * excess);
+    if (peak > grade.knee) {
+        float excess = peak - grade.knee;
+        float rolled = grade.knee + excess / (1.0 + grade.rolloff * excess);
         light *= min(rolled, 1.0) / peak;
     }
     return float3(imprintHLGEncode(light.r), imprintHLGEncode(light.g), imprintHLGEncode(light.b));
 }
 
+// Distribute more samples around optical black, where HLG rises steeply.
+// The inverse transfer clamps all lower values to zero scene light.
+constant float appleLogBlack = 47.28711236 * 0.05641088 * 0.05641088;
+// Chroma reconstruction can push individual RGB channels above 1. Clamping
+// there shifts the hue of saturated lights. Cover all 10-bit video codes,
+// including headroom: max B' = (1023-64)/876 + 2*(1-0.0593)*(1023-512)/896.
+constant float appleLogSpan = 2.18 - appleLogBlack;
+
+kernel void makeAppleLogLUT(texture3d<float, access::write> table [[texture(0)]],
+                            constant AppleLogGrade &grade [[buffer(0)]],
+                            uint3 index [[thread_position_in_grid]]) {
+    float3 t = float3(index) / float(table.get_width() - 1);
+    float3 signal = appleLogBlack + appleLogSpan * t * t;
+    table.write(float4(gradeAppleLog(signal, grade), 1.0), index);
+}
+
+float3 applyAppleLogLUT(texture3d<float, access::read> table, float3 signal) {
+    uint last = table.get_width() - 1;
+    float3 position = sqrt(saturate((signal - appleLogBlack) / appleLogSpan)) * float(last);
+    uint3 base = min(uint3(position), uint3(last - 1));
+    float3 f = position - float3(base);
+
+    // Tetrahedral interpolation keeps grays on the cube diagonal, including
+    // at the highlight shoulder. Break ties in opposite order for max/min.
+    uint hi = f.x >= f.y && f.x >= f.z ? 0 : (f.y >= f.z ? 1 : 2);
+    uint lo = f.z <= f.y && f.z <= f.x ? 2 : (f.y <= f.x ? 1 : 0);
+    float mid = f[3 - hi - lo];
+    uint3 a = base, b = base + 1;
+    a[hi] += 1;
+    b[lo] -= 1;
+    return table.read(base).rgb * (1.0 - f[hi]) + table.read(a).rgb * (f[hi] - mid)
+         + table.read(b).rgb * (mid - f[lo]) + table.read(base + 1).rgb * f[lo];
+}
+
 kernel void appleLogToHLG(constant OutputPreviewArguments &args [[buffer(0)]],
-                          constant uint &cinematic [[buffer(1)]],
                           texture2d<float, access::read> srcY [[texture(0)]],
                           texture2d<float, access::sample> srcC [[texture(1)]],
                           texture2d<float, access::write> dstY [[texture(2)]],
                           texture2d<float, access::write> dstC [[texture(3)]],
+                          texture3d<float, access::read> table [[texture(4)]],
                           uint2 cell [[thread_position_in_grid]]) {
     constexpr sampler linearChroma(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr float codes = 65535.0 / 64.0;
@@ -1128,7 +1182,7 @@ kernel void appleLogToHLG(constant OutputPreviewArguments &args [[buffer(0)]],
             float r = luma + 2.0 * (1.0 - kr) * cbcr.y;
             float b = luma + 2.0 * (1.0 - kb) * cbcr.x;
             float g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
-            float3 rgb = gradeAppleLog(float3(r, g, b), cinematic != 0);
+            float3 rgb = applyAppleLogLUT(table, float3(r, g, b));
             float hlgY = dot(rgb, imprintLumaWeights);
             dstY.write(quantize10Bit((64.0 + 876.0 * hlgY) / codes), p);
             chroma += (rgb.br - hlgY) / (2.0 * (1.0 - imprintLumaWeights.br));

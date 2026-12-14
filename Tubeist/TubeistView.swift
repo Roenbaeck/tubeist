@@ -106,7 +106,15 @@ struct TubeistView: View {
     @State private var styleStrength: Float = 1.0
     @State private var effect: String = Settings.effect ?? NO_EFFECT
     @State private var effectStrength: Float = 1.0
-    
+    @State private var activeHDRMode: HDRCaptureMode = .native
+    @State private var appleLogLUT = Settings.appleLogLUT
+
+    private var stylingUnlocked: Bool { Purchaser.shared.hasStyling }
+    private var needsNativeHDR: Bool {
+        activeHDRMode == .appleLog && !stylingUnlocked && isCameraReady && canPrepareCamera
+            && !appState.isStreamSessionRunning
+    }
+
     @State private var interaction = Interaction()
     @State private var youtubePollingTask: Task<Void, Never>? = nil
     @State private var youtubeStatusGeneration = UUID()
@@ -308,7 +316,8 @@ struct TubeistView: View {
         let capabilities = await CaptureDirector.shared.focusCapabilities()
         let mode = await CaptureDirector.shared.activeHDRMode()
         guard !Task.isCancelled else { return }
-        if mode != Settings.hdrCaptureMode {
+        activeHDRMode = mode
+        if mode == .native, Settings.hdrCaptureMode == .appleLog {
             fade("Apple Log unavailable. Using Native HDR.")
         }
         focusCapabilities = capabilities
@@ -323,6 +332,7 @@ struct TubeistView: View {
         await Streamer.shared.setAppState(appState)
         guard !Task.isCancelled else { return }
         if isUITesting {
+            activeHDRMode = Settings.hdrCaptureMode
             isCameraReady = true
             showSplashScreen = false
             splashOpacity = 0
@@ -331,6 +341,7 @@ struct TubeistView: View {
 #if targetEnvironment(simulator)
         // The simulator has no camera. Skip capture startup so the controls
         // and layout can still be exercised instead of ending on an error alert.
+        activeHDRMode = Settings.hdrCaptureMode
         isCameraReady = true
         showSplashScreen = false
         splashOpacity = 0
@@ -593,7 +604,7 @@ struct TubeistView: View {
                     }
                 }
             }
-            else if style != NO_STYLE || effect != NO_EFFECT {
+            else if stylingUnlocked, style != NO_STYLE || effect != NO_EFFECT {
                 VStack {
                     HStack {
                         Image(systemName: "camera.filters")
@@ -841,8 +852,9 @@ struct TubeistView: View {
                                 Settings.showHorizonLevel = enabled
                             }
                         }
-                        if showStylingPicker {
-                            StylingControlsPanel(style: $style, effect: $effect)
+                        if showStylingPicker && stylingUnlocked {
+                            StylingControlsPanel(style: $style, effect: $effect,
+                                                 lut: activeHDRMode == .appleLog ? $appleLogLUT : nil)
                                 .frame(width: min(420, width - 24))
                                 .padding(.horizontal, 12)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -862,6 +874,10 @@ struct TubeistView: View {
                                     LOG("Selected effect: \(newEffect)", level: .debug)
                                     Settings.effect = newEffect
                                     Task { await FrameGrabber.shared.refreshEffect() }
+                                }
+                                .onChange(of: appleLogLUT) { _, lut in
+                                    Settings.appleLogLUT = lut
+                                    Task { await FrameGrabber.shared.refreshAppleLogLUT() }
                                 }
                         }
 
@@ -1150,13 +1166,15 @@ struct TubeistView: View {
                     .accessibilityHint("Tap to switch input and output.")
                     
                     SmallButton(imageName: "camera.filters",
-                                foregroundColor: Purchaser.shared.isProductPurchased("tubeist_lifetime_styling") ? showStylingPicker ? .yellow : .white : .red) {
-                        if Purchaser.shared.isProductPurchased("tubeist_lifetime_styling") {
-                            showStylingPicker.toggle()
-                            if showStylingPicker {
-                                showCameraPicker = false
-                                showStabilizationPicker = false
-                            }
+                                foregroundColor: stylingUnlocked ? (showStylingPicker ? .yellow : .white) : .red) {
+                        guard stylingUnlocked else {
+                            fade("Unlock styles, effects and Apple Log in Settings")
+                            return
+                        }
+                        showStylingPicker.toggle()
+                        if showStylingPicker {
+                            showCameraPicker = false
+                            showStabilizationPicker = false
                         }
                     }
                     
@@ -1307,6 +1325,17 @@ struct TubeistView: View {
             guard isCameraReady, !isUITesting, !appState.soonGoingToBackground, !showSettings else { return }
             await updateCameraProperties()
         }
+        .task(id: needsNativeHDR) {
+            guard needsNativeHDR, !isUITesting else { return }
+            do {
+                try await Streamer.shared.restoreNativeHDRIfIdle()
+            } catch {
+                appState.activeAlert = error.localizedDescription
+            }
+        }
+        .onChange(of: stylingUnlocked) { _, unlocked in
+            if !unlocked { showStylingPicker = false }
+        }
         .onDisappear {
             fadeTask?.cancel()
             appState.streamKeySetup.cancel()
@@ -1402,6 +1431,7 @@ struct TubeistView: View {
                 appState.activitySession?.highlightsEnabled = CommandLine.arguments.contains("-show-test-highlight")
                 appState.setStreamSessionState(.live)
                 appState.highlightsAvailable = true
+                activeHDRMode = Settings.hdrCaptureMode
                 isCameraReady = true
                 showSplashScreen = false
                 splashOpacity = 0

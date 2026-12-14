@@ -210,11 +210,11 @@ private class DeviceActor {
         stabilizations = supportedModes
     }
     
-    func setup(cameraDevice videoDevice: AVCaptureDevice, microphoneDevice: AVCaptureDevice, session: AVCaptureSession) throws {
+    func setup(cameraDevice videoDevice: AVCaptureDevice, microphoneDevice: AVCaptureDevice, session: AVCaptureSession) async throws {
         // Fetch frame rate from settings
         self.frameRate = Settings.selectedPreset.frameRate
 
-        let requested = Settings.hdrCaptureMode
+        let requested = await Settings.hdrCaptureMode
         guard let (format, mode) = videoDevice.captureFormat(for: requested, frameRate: frameRate) else {
             throw CaptureSetupError.formatUnavailable
         }
@@ -358,7 +358,7 @@ private class DeviceActor {
             }
             
             // custom controls must be added in a nonisolated context
-            if await Purchaser.shared.isProductPurchased("tubeist_lifetime_styling") {
+            if await Purchaser.shared.hasStyling {
                 self.addCustomCameraControls(to: session)
             }
             

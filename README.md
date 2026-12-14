@@ -118,9 +118,22 @@ Tubeist derives a bitrate ladder from the selected preset. It reduces quality wh
 
 ### Experimental HDR capture
 
-Choose **Settings → HDR capture** before streaming or recording. **Native HDR** keeps the iPhone's built-in HLG processing and is the default. **Natural HDR** grades Apple Log with neutral color and a gentle highlight roll-off. **Cinematic HDR** deepens shadows, boosts saturation and starts compressing highlights earlier.
+Choose **Settings → HDR capture** before streaming or recording. **Native HDR** is free, uses the iPhone's built-in HLG processing and is the default. **Apple Log** and all six LUTs are included in **Styles and Effects Lifetime Access**. Existing owners get them automatically on supported cameras.
 
-Selecting a grade opens **Output** so you can see what viewers will receive. **Input** shows the camera feed. Both grades use the original Apple Log profile on compatible camera formats. Tubeist reports a fallback to Native HDR if the lens or preset lacks support. All three modes deliver 10-bit HLG/BT.2020. Styles and overlays run after grading. Recordings contain the same graded video as the stream.
+Choose **Apple Log** and tap **Save** to open the **Output** monitor and see the graded video. **Input** shows the camera feed. If the lens or preset lacks Apple Log support, Tubeist reports the fallback to Native HDR and hides the LUT control.
+
+With Apple Log active, open **Style and effects → LUT** to switch looks without restarting the camera, even during a stream or recording. Tubeist remembers your last selection.
+
+| LUT | What to look for |
+| --- | --- |
+| Natural | Neutral color and a gentle transition into bright highlights |
+| Cinematic | Deep, cool shadows with warm midtones and rich reds |
+| Golden | Honey-colored light, warm skin tones and leafy greens |
+| Nordic | Cool shadows, crisp blues and restrained warm colors |
+| Vintage | Lifted blacks, softer contrast and muted colors |
+| Silver | High contrast with just a trace of color |
+
+Both capture modes deliver 10-bit HLG/BT.2020. Styles, effects and overlays run after grading. LUT changes appear in the stream and recording as well as the Output monitor.
 
 For a comparison, use **Record only**, keep the lens, exposure, white balance, frame rate and bitrate consistent, and disable styles and overlays. Try a backlit face, bright signs at night and a move from daylight into shade. Compare the recordings on an HDR display and check the journal for dropped frames. See the [on-device test](#testing-apple-log) for a short performance check.
 
@@ -212,7 +225,7 @@ Continuous integration enforces the YouTube-only source boundary, Swift parsing,
 
 ### Testing Apple Log
 
-On a supported iPhone with camera permission, launch a Debug build with the `-apple-log-probe` argument. The probe uses the rear wide camera for a few seconds. It checks Native HDR and both grades at 4K60, or 4K30 if needed, and encodes HEVC 4:2:0 at 20 Mbps in memory. It reports camera drops, frame counts, HDR metadata checks and GPU timings after ten warmup frames per grade. It never saves or uploads video. Launch normally to return to the camera controls.
+On a supported iPhone with camera permission, launch a Debug build with the `-apple-log-probe` argument. The probe uses the rear wide camera for a few seconds. It checks Native HDR, then switches through all six LUTs in a single Apple Log session at 4K60, or 4K30 if needed. It encodes HEVC 4:2:0 at 20 Mbps in memory and reports camera drops, frame counts, HDR metadata checks and GPU timings after ten warmup frames per LUT. It never saves or uploads video. Launch normally to return to the camera controls.
 
 This short test checks the capture and encoding path. Assess sustained temperature, battery drain and playback quality separately. The simulator tests in `AppleLogGradingTests` use a reference chart to check signal levels, chroma, timestamps and processing order.
 

@@ -3,6 +3,17 @@ import Testing
 
 @MainActor
 struct PurchaseEntitlementsTests {
+    @Test func stylingAccessFollowsTheExistingLifetimePurchaseAndRevocation() {
+        let state = PurchaseEntitlements(productIDs: ["unrelated"])
+        #expect(!state.hasStyling)
+        state.setPurchased(true, productID: "tubeist_lifetime_styling")
+        #expect(state.hasStyling)
+        let verification = state.beginVerification()
+        state.setPurchased(false, productID: "tubeist_lifetime_styling")
+        state.finishVerification(["tubeist_lifetime_styling"], id: verification)
+        #expect(!state.hasStyling)
+    }
+
     @Test func launchSnapshotCannotUndoANewerPurchaseOrRevocation() {
         let state = PurchaseEntitlements(productIDs: ["revoked", "stale-cache"])
         let verification = state.beginVerification()

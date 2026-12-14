@@ -508,6 +508,9 @@ struct SettingsView: View {
                 guard !Task.isCancelled else { return }
                 await loadYouTubeBroadcast(forStreamKey: context.streamKey)
             }
+            .onChange(of: Purchaser.shared.hasStyling) { _, unlocked in
+                if !unlocked { hdrCaptureMode = .native }
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarItems(leading: Group {
@@ -562,7 +565,7 @@ struct SettingsView: View {
                                 youtubeService.errorMessage = nil
                                 saveErrorMessage = nil
                                 appState.activityPreferences = .saved
-                                if hdrCaptureMode != .native, previousSettings?.hdrCaptureMode != hdrCaptureMode {
+                                if Settings.hdrCaptureMode == .appleLog, previousSettings?.hdrCaptureMode != .appleLog {
                                     appState.activeMonitor = .output
                                 }
                                 applySavedYouTubeStatus(previousStreamKey: previousSettings?.streamKey)
@@ -889,19 +892,10 @@ struct SettingsView: View {
             }
         }
 
-        if !Purchaser.shared.isProductPurchased("tubeist_lifetime_styling") {
-            if let product = appState.availableProducts["tubeist_lifetime_styling"] {
-                Section(header: Text("In-App Purchases"), footer: Text("This set of styles and effects is the only unlockable content in this app, made available at the lowest price possible. Once unlocked you have lifetime access to all styles and effects. It is a small contribution going toward continued app development.")) {
-                    HStack {
-                        Text("Styles and Effects Lifetime Access")
-                        Spacer()
-                        Button(product.displayPrice) {
-                            Task {
-                                await Purchaser.shared.purchase(product: product)
-                            }
-                        }
-                    }
-                }
+        if !Purchaser.shared.hasStyling, appState.availableProducts[Purchaser.stylingProductID] != nil {
+            Section(header: Text("In-App Purchases"),
+                    footer: Text("One purchase unlocks all styles and effects, plus Apple Log and live LUT selection on supported cameras.")) {
+                stylingPurchaseRow
             }
         }
 
@@ -1195,6 +1189,47 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private var stylingPurchaseRow: some View {
+        if let product = appState.availableProducts[Purchaser.stylingProductID] {
+            HStack {
+                Label("Styles and Effects Lifetime Access", systemImage: "lock")
+                Spacer()
+                Button(product.displayPrice) {
+                    Task { await Purchaser.shared.purchase(product: product) }
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Unlock Styles and Effects Lifetime Access for \(product.displayPrice)")
+            }
+        }
+    }
+
+    private var hdrCaptureSection: some View {
+        let unlocked = Purchaser.shared.hasStyling
+        return Section {
+            Picker("HDR capture", selection: unlocked ? $hdrCaptureMode : .constant(.native)) {
+                ForEach(HDRCaptureMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!unlocked)
+            .accessibilityIdentifier("hdr-capture-mode")
+            if !unlocked { stylingPurchaseRow }
+        } header: {
+            Text("HDR capture (experimental)")
+        } footer: {
+            if !unlocked {
+                Text("Native HDR is included. Styles and Effects Lifetime Access unlocks Apple Log and live LUT selection on supported cameras.")
+                    .accessibilityIdentifier("apple-log-locked")
+            } else if hdrCaptureMode == .native {
+                Text("Use the iPhone’s built-in HLG processing. This is the default and uses the least GPU power.")
+            } else {
+                Text("Choose a LUT in Style and effects, even while live. Output shows the graded HDR video. If this camera or preset doesn’t support Apple Log, Tubeist uses Native HDR.")
+            }
+        }
+    }
+
+    @ViewBuilder
     private var captureSettingsSections: some View {
         Section(header: Text("Camera"), footer: Text("Select if the camera will be moving around with altering scenery or remain stationary aimed at a single scene. If you do not want to get suggested presets and instead configure settings in detail, select 'Custom' here.")) {
             Picker("Camera Position", selection: cameraPositionBinding) {
@@ -1317,29 +1352,7 @@ struct SettingsView: View {
             }
         }
 
-        Section {
-            Picker("HDR capture", selection: $hdrCaptureMode) {
-                ForEach(HDRCaptureMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .accessibilityIdentifier("hdr-capture-mode")
-            .accessibilityValue(hdrCaptureMode.title)
-        } header: {
-            Text("HDR capture (experimental)")
-        } footer: {
-            switch hdrCaptureMode {
-            case .native:
-                Text("Use the iPhone’s built-in HLG processing. This is the default and uses the least GPU power.")
-            case .natural:
-                Text("Grade Apple Log to HLG with neutral color and a gentle transition into bright highlights.")
-            case .cinematic:
-                Text("Grade Apple Log to HLG with deeper shadows, richer color and softer highlights.")
-            }
-            if hdrCaptureMode != .native {
-                Text("Output shows the grade. Input shows the camera feed. Tubeist uses Native HDR if this camera or preset lacks Apple Log support.")
-            }
-        }
+        hdrCaptureSection
 
         Section {
             Toggle("Input resolution syncs with output resolution", isOn: $inputSyncsWithOutput)
@@ -2118,9 +2131,38 @@ final class Settings: Sendable {
             UserDefaults.standard.set(newValue, forKey: "Prefers422Chroma")
         }
     }
-    static var hdrCaptureMode: HDRCaptureMode {
-        get { UserDefaults.standard.string(forKey: "HDRCaptureMode").flatMap(HDRCaptureMode.init(rawValue:)) ?? .native }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: "HDRCaptureMode") }
+    // The first prototype stored "natural" or "cinematic" as the capture mode.
+    // Read it without mutating a Settings draft, and preserve the LUT on Save.
+    private static var legacyLUT: AppleLogLUT? {
+        switch UserDefaults.standard.string(forKey: "HDRCaptureMode") {
+        case "natural": .natural
+        case "cinematic": .cinematic
+        default: nil
+        }
+    }
+    // Both camera setup and Settings use the permitted mode. The stored
+    // preference can predate the purchase gate or a StoreKit revocation.
+    @MainActor static var hdrCaptureMode: HDRCaptureMode {
+        get { Purchaser.shared.hasStyling ? preferredHDRCaptureMode : .native }
+        set { preferredHDRCaptureMode = Purchaser.shared.hasStyling ? newValue : .native }
+    }
+    static var preferredHDRCaptureMode: HDRCaptureMode {
+        get {
+            if legacyLUT != nil { return .appleLog }
+            return UserDefaults.standard.string(forKey: "HDRCaptureMode").flatMap(HDRCaptureMode.init(rawValue:)) ?? .native
+        }
+        set {
+            if let legacyLUT, UserDefaults.standard.object(forKey: "AppleLogLUT") == nil {
+                appleLogLUT = legacyLUT
+            }
+            UserDefaults.standard.set(newValue.rawValue, forKey: "HDRCaptureMode")
+        }
+    }
+    static var appleLogLUT: AppleLogLUT {
+        get {
+            UserDefaults.standard.string(forKey: "AppleLogLUT").flatMap(AppleLogLUT.init(rawValue:)) ?? legacyLUT ?? .natural
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "AppleLogLUT") }
     }
     static var isInputSyncedWithOutput: Bool {
         get {

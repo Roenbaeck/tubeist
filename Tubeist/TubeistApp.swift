@@ -469,6 +469,7 @@ struct TubeistApp: App {
             }
             if CommandLine.arguments.contains("-reset-hdr-capture") {
                 UserDefaults.standard.removeObject(forKey: "HDRCaptureMode")
+                UserDefaults.standard.removeObject(forKey: "AppleLogLUT")
             }
             startupAlert = nil
         }

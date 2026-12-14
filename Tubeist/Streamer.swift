@@ -522,6 +522,23 @@ final class Streamer: Sendable {
         }
     }
 
+    // A refund can arrive while a camera graph is already configured. Keep
+    // an active stream intact and change formats once the camera is idle.
+    func restoreNativeHDRIfIdle() async throws {
+        try await commandQueue.run { [self] in
+            guard await !streamingActor.sessionState().ownsMediaPipeline,
+                  await !streamingActor.isSettingsPresented(),
+                  await MainActor.run(body: { UIApplication.shared.applicationState == .active }) else { return }
+            try await restoreNativeHDRAfterRevocation()
+        }
+    }
+
+    private func restoreNativeHDRAfterRevocation() async throws {
+        guard await CaptureDirector.shared.activeHDRMode() == .appleLog,
+              await !Purchaser.shared.hasStyling else { return }
+        try await performSessionCycle()
+    }
+
     private func performSessionCycle() async throws {
         let outputting = await CaptureDirector.shared.isOutputting()
         if outputting {
@@ -708,6 +725,9 @@ final class Streamer: Sendable {
             let prepared = try await preflight.value
             await streamingActor.setPreflightCancellation(nil)
             try await streamingActor.throwIfStopRequested()
+            // A Start from the watch or a long preflight can race the idle
+            // preview's entitlement check. Recheck before accepting media.
+            try await restoreNativeHDRAfterRevocation()
             try await ContentPackager.shared.beginPackaging(
                 plan: outputPlan,
                 serviceName: prepared.serviceName,

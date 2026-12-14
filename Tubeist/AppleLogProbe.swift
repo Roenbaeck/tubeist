@@ -33,17 +33,18 @@ enum AppleLogProbe {
 
         let queue = DispatchQueue(label: "Tubeist.AppleLogProbe", qos: .userInitiated)
         var report = ["4K at \(Int(fps)) fps, HEVC 4:2:0 at 20 Mbps"]
-        for modes: [HDRCaptureMode] in [[.native], [.natural, .cinematic]] {
+        for mode in HDRCaptureMode.allCases {
             try Task.checkCancellation()
-            let colorSpace = modes[0].colorSpace
+            let colorSpace = mode.colorSpace
             guard let format = camera.findFormat(frameRate: fps, colorSpace: colorSpace, width: 3840, height: 2160) else {
                 throw CaptureSetupError.formatUnavailable
             }
             try camera.applyCaptureFormat(format, frameRate: fps, colorSpace: colorSpace)
-            let receiver = try Receiver(modes: modes, fps: fps)
+            let receiver = try Receiver(mode: mode, fps: fps)
             output.setSampleBufferDelegate(receiver, queue: queue)
             session.startRunning()
-            let finished = receiver.done.wait(timeout: .now() + 8)
+            let duration = Double(receiver.totalFrames) / fps
+            let finished = receiver.done.wait(timeout: .now() + duration + 5)
             output.setSampleBufferDelegate(nil, queue: nil)
             session.stopRunning()
             guard finished == .success else { throw MediaEncodingError.invalid("Camera timed out") }
@@ -55,40 +56,37 @@ enum AppleLogProbe {
     /// The serial capture queue owns all processing and drains before finish().
     private final class Receiver: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let done = DispatchSemaphore(value: 0)
-        let modes: [HDRCaptureMode]
-        let graders: [HDRCaptureMode: AppleLogGrader]
+        let luts: [AppleLogLUT]
+        let grader: AppleLogGrader?
         let gpu: MTLCommandQueue
         let encoder: HEVCVideoEncoder
         let framesPerGrade: Int
+        var totalFrames: Int { max(1, luts.count) * framesPerGrade }
         var count = 0, encoded = 0, dropped = 0
-        var timings: [HDRCaptureMode: [Double]] = [:]
+        var timings: [AppleLogLUT: [Double]] = [:]
         var error: Error?
         var inputSummary = ""
 
-        init(modes: [HDRCaptureMode], fps: Double) throws {
+        init(mode: HDRCaptureMode, fps: Double) throws {
             guard let device = MTLCreateSystemDefaultDevice(), let gpu = device.makeCommandQueue(),
                   let library = device.makeDefaultLibrary() else { throw OutputPreviewError.unavailable }
             var cache: CVMetalTextureCache?
             guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess, let cache else {
                 throw OutputPreviewError.unavailable
             }
-            self.modes = modes
+            luts = mode == .appleLog ? AppleLogLUT.allCases : []
             self.gpu = gpu
             framesPerGrade = Int(fps) + 10
-            var graders: [HDRCaptureMode: AppleLogGrader] = [:]
-            for mode in modes where mode != .native {
-                graders[mode] = try AppleLogGrader(mode: mode, library: library, cache: cache)
-            }
-            self.graders = graders
+            grader = mode == .appleLog ? try AppleLogGrader(library: library, cache: cache) : nil
             encoder = try HEVCVideoEncoder(width: 3840, height: 2160, frameRate: fps, bitrate: 20_000_000)
         }
 
         func captureOutput(_ output: AVCaptureOutput, didDrop sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-            if count > 0 && count < modes.count * framesPerGrade { dropped += 1 }
+            if count > 0 && count < totalFrames { dropped += 1 }
         }
 
         func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-            guard error == nil, count < modes.count * framesPerGrade else { return }
+            guard error == nil, count < totalFrames else { return }
             do {
                 guard let input = sample.imageBuffer, CVPixelBufferGetWidth(input) == 3840,
                       CVPixelBufferGetHeight(input) == 2160 else { throw CaptureSetupError.formatUnavailable }
@@ -101,11 +99,11 @@ enum AppleLogProbe {
                     inputSummary = "\(profile ?? "HLG"), \(type), matrix \(matrix ?? "missing")"
                     print("APPLE_LOG_INPUT \(inputSummary)")
                 }
-                let mode = modes[count / framesPerGrade]
                 var pixels = input
-                if let grader = graders[mode] {
+                if let grader {
+                    let lut = luts[count / framesPerGrade]
                     guard let commands = gpu.makeCommandBuffer() else { throw OutputPreviewError.unavailable }
-                    let graded = try grader.encode(sample, into: commands).sample
+                    let graded = try grader.encode(sample, lut: lut, into: commands).sample
                     commands.commit()
                     commands.waitUntilCompleted()
                     guard commands.status == .completed, let image = graded.imageBuffer,
@@ -114,7 +112,7 @@ enum AppleLogProbe {
                     }
                     pixels = image
                     if count % framesPerGrade >= 10 {
-                        timings[mode, default: []].append((commands.gpuEndTime - commands.gpuStartTime) * 1000)
+                        timings[lut, default: []].append((commands.gpuEndTime - commands.gpuStartTime) * 1000)
                     }
                 }
                 _ = try OutputPreviewArguments(pixelBuffer: pixels)
@@ -122,7 +120,7 @@ enum AppleLogProbe {
                                    forceKeyframe: count % framesPerGrade == 0)
                 count += 1
                 try inspect(encoder.takeOutput())
-                if count == modes.count * framesPerGrade { done.signal() }
+                if count == totalFrames { done.signal() }
             } catch {
                 self.error = error
                 done.signal()
@@ -147,10 +145,10 @@ enum AppleLogProbe {
             try inspect(encoder.finish())
             guard encoded == count else { throw MediaEncodingError.invalid("Encoded \(encoded) of \(count) frames") }
             var lines = [inputSummary, "\(encoded)/\(count) HLG/BT.2020 HEVC frames, \(dropped) camera drops"]
-            for mode in modes {
-                guard let ms = timings[mode]?.sorted(), !ms.isEmpty else { continue }
+            for lut in luts {
+                guard let ms = timings[lut]?.sorted(), !ms.isEmpty else { continue }
                 lines.append(String(format: "%@ GPU median %.2f ms, p95 %.2f ms",
-                                    mode.title, ms[ms.count / 2], ms[ms.count * 95 / 100]))
+                                    lut.title, ms[ms.count / 2], ms[ms.count * 95 / 100]))
             }
             return lines
         }

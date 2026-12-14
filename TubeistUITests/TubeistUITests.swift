@@ -425,27 +425,46 @@ final class TubeistUITests: XCTestCase {
     }
 
     @MainActor
-    func testHDRGradeUsesOutputAndRespectsSaveAndCancel() {
-        let app = launchForUITesting(additionalArguments: ["-reset-hdr-capture", "-Overlays", "[]"])
+    func testAppleLogRequiresStylingEvenWithASavedPrototypeGrade() {
+        let app = launchForUITesting(additionalArguments: ["-purchased_products", "()",
+                                                            "-HDRCaptureMode", "cinematic", "-Overlays", "[]"])
+        XCTAssertEqual(app.buttons["Monitor selection"].value as? String, "Input")
+        app.buttons["Style and effects"].tap()
+        XCTAssertFalse(app.buttons["apple-log-lut"].exists)
+        XCTAssertFalse(app.buttons["Style Selection"].exists)
+        XCTAssertFalse(app.buttons["Effect Selection"].exists)
+        app.buttons["Settings"].tap()
+        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+        let picker = app.segmentedControls["hdr-capture-mode"]
+        scrollTo(picker, in: app)
+        XCTAssertTrue(picker.buttons["Native HDR"].isSelected)
+        XCTAssertFalse(picker.buttons["Apple Log"].isEnabled)
+        XCTAssertTrue(app.staticTexts["apple-log-locked"].exists)
+        app.buttons["Cancel"].tap()
+    }
+
+    @MainActor
+    func testHDRCaptureAndLUTRespectSaveCancelAndRelaunch() {
+        let app = launchForUITesting(additionalArguments: ["-reset-hdr-capture", "-Overlays", "[]",
+                                                            "-purchased_products", "(tubeist_lifetime_styling)"])
         defer {
             app.terminate()
+            app.launchArguments = ["-ui-testing", "-reset-hdr-capture"]
             app.launch()
             app.terminate()
         }
-        let picker = app.buttons["hdr-capture-mode"]
+        let picker = app.segmentedControls["hdr-capture-mode"]
         func openPicker(expected: String) {
             app.buttons["Settings"].tap()
             XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
             scrollTo(picker, in: app)
-            XCTAssertEqual(picker.value as? String, expected)
+            XCTAssertTrue(picker.buttons[expected].isSelected)
         }
         openPicker(expected: "Native HDR")
-        picker.tap()
-        app.buttons["Cinematic HDR"].tap()
+        picker.buttons["Apple Log"].tap()
         app.buttons["Cancel"].tap()
         openPicker(expected: "Native HDR")
-        picker.tap()
-        app.buttons["Natural HDR"].tap()
+        picker.buttons["Apple Log"].tap()
         let key = app.secureTextFields["YouTube HLS Stream Key"]
         scrollTo(key, in: app, searchDirection: -1)
         key.tap()
@@ -453,8 +472,61 @@ final class TubeistUITests: XCTestCase {
         app.buttons["Save"].tap()
         XCTAssertTrue(app.buttons["Cancel"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.buttons["Monitor selection"].value as? String, "Output")
-        openPicker(expected: "Natural HDR")
+
+        app.buttons["Style and effects"].tap()
+        let lut = app.buttons["apple-log-lut"]
+        XCTAssertTrue(lut.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Style Selection"].exists)
+        XCTAssertTrue(app.buttons["Effect Selection"].exists)
+        XCTAssertEqual(lut.value as? String, "Natural")
+        lut.tap()
+        app.buttons["Cinematic"].tap()
+        XCTAssertEqual(lut.value as? String, "Cinematic")
+
+        app.terminate()
+        app.launchArguments.removeAll { $0 == "-reset-hdr-capture" }
+        app.launch()
+        app.buttons["Style and effects"].tap()
+        XCTAssertTrue(lut.waitForExistence(timeout: 3))
+        XCTAssertEqual(lut.value as? String, "Cinematic")
+        app.buttons["Style and effects"].tap()
+        openPicker(expected: "Apple Log")
         app.buttons["Cancel"].tap()
+    }
+
+    @MainActor
+    func testLUTIsThirdStylingOptionOnlyDuringAppleLogCapture() {
+        let arguments = ["-highlight-layout-test", "-Overlays", "[]",
+                         "-purchased_products", "(tubeist_lifetime_styling)"]
+        let app = launchForUITesting(additionalArguments: arguments + ["-HDRCaptureMode", "native"])
+        let lut = app.buttons["apple-log-lut"]
+        app.buttons["Style and effects"].tap()
+        XCTAssertTrue(app.buttons["Style Selection"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Effect Selection"].exists)
+        XCTAssertFalse(lut.exists)
+        app.terminate()
+
+        app.launchArguments = ["-ui-testing"] + arguments + ["-HDRCaptureMode", "appleLog"]
+        app.launch()
+        app.buttons["Style and effects"].tap()
+        XCTAssertTrue(lut.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Style Selection"].isHittable)
+        XCTAssertTrue(app.buttons["Effect Selection"].isHittable)
+        XCTAssertTrue(lut.isHittable)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Apple Log LUT during live capture"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let original = lut.value as? String ?? "Natural"
+        let looks = ["Natural", "Cinematic", "Golden", "Nordic", "Vintage", "Silver"]
+        XCTAssertTrue(looks.contains(original))
+        for title in looks.filter({ $0 != original }) + [original] {
+            lut.tap()
+            let option = app.buttons[title]
+            XCTAssertTrue(option.waitForExistence(timeout: 3))
+            option.tap()
+            XCTAssertEqual(lut.value as? String, title)
+        }
     }
 
     @MainActor
