@@ -112,7 +112,7 @@ private final class CaptureDropCounter: @unchecked Sendable {
     func count() -> Int { lock.withLock { total } }
 }
 
-private actor FrameTinkerer {
+actor FrameTinkerer {
     // GPU work and hardware encoding overlap, sharing the same bounded
     // arrival-age budget as the capture queue. No pixel copies or retiming.
     private let encodingMailbox = BoundedAsyncMailbox<SendableSampleBuffer>(
@@ -151,6 +151,10 @@ private actor FrameTinkerer {
     private var vhsSourceY: MTLTexture?
     private var vhsSourceCbCr: MTLTexture?
     private var afterglowSource = AfterglowSource()
+    private var grader: AppleLogGrader?
+    private nonisolated let gradingDrops = CaptureDropCounter()
+    nonisolated func resetGradingDropCount() { gradingDrops.reset() }
+    nonisolated func gradingDropCount() -> Int { gradingDrops.count() }
     private var loggedDiagnostics: Set<String> = []
 
     // overlay imprinting
@@ -180,17 +184,28 @@ private actor FrameTinkerer {
         depth: 1
     )
 
+    func prepareHDR(_ mode: HDRCaptureMode) throws {
+        if mode == .native {
+            grader = nil
+        } else if grader?.mode != mode {
+            guard let library, let textureCache else {
+                throw CaptureSetupError.configuration("Apple Log requires Metal")
+            }
+            grader = try AppleLogGrader(mode: mode, library: library, cache: textureCache)
+        }
+    }
+
     func start() {
         grabbingFrames = true
     }
     func stop() {
         grabbingFrames = false
+        grader = nil
     }
     func isActive() -> Bool {
         grabbingFrames
     }
-    func refreshStyle() {
-        let selectedStyle = Settings.style
+    func refreshStyle(_ selectedStyle: String? = Settings.style) {
         if selectedStyle != AFTERGLOW_STYLE { afterglowSource = AfterglowSource() }
         guard let selectedStyle, selectedStyle != NO_STYLE else {
             style = nil
@@ -448,7 +463,7 @@ private actor FrameTinkerer {
         LOG(String(format: "Overlay texture upload took %.0f ms", seconds * 1000), level: .debug)
     }
     
-    func createTextures(from sampleBuffer: CMSampleBuffer) -> Bool {
+    private func createTextures(from sampleBuffer: CMSampleBuffer, gradedPlanes: MetalVideoPlanes?) -> Bool {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             logTextureFailure("Cannot get a pixel buffer from the video sample")
             return false
@@ -463,7 +478,8 @@ private actor FrameTinkerer {
         }
 
         let currentPixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        if measureTextures || pixelFormat != currentPixelFormat {
+        if measureTextures || pixelFormat != currentPixelFormat ||
+            lumaWidth != CVPixelBufferGetWidth(pixelBuffer) || lumaHeight != CVPixelBufferGetHeight(pixelBuffer) {
             let measuredLumaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
             let measuredLumaHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
             let measuredChromaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
@@ -519,48 +535,20 @@ private actor FrameTinkerer {
                 argsPointer.pointee.matrixKb = imprintArguments.matrixKb
             }
         }
-        var newLumaTexture: CVMetalTexture?
-        let lumaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .r16Unorm,
-            lumaWidth,
-            lumaHeight,
-            0,
-            &newLumaTexture
-        )
-        var newChromaTexture: CVMetalTexture?
-        let chromaStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .rg16Unorm,
-            chromaWidth,
-            chromaHeight,
-            1,
-            &newChromaTexture
-        )
-        guard lumaStatus == kCVReturnSuccess,
-              chromaStatus == kCVReturnSuccess,
-              let newLumaTexture,
-              let newChromaTexture,
-              CVMetalTextureGetTexture(newLumaTexture) != nil,
-              CVMetalTextureGetTexture(newChromaTexture) != nil else {
+        // Reuse the grader's exact texture views. This keeps the write and
+        // subsequent reads visible to Metal's resource hazard tracking.
+        do {
+            let planes = try gradedPlanes ?? MetalVideoPlanes(pixelBuffer, cache: textureCache, usage: [.shaderRead, .shaderWrite])
+            lumaTexture = planes.luma
+            chromaTexture = planes.chroma
+            return true
+        } catch {
             lumaTexture = nil
             chromaTexture = nil
             CVMetalTextureCacheFlush(textureCache, 0)
-            logTextureFailure(
-                "Could not create Metal textures from the pixel buffer planes " +
-                "(luma \(lumaStatus), chroma \(chromaStatus), format \(CVPixelBufferGetPixelFormatType(pixelBuffer)))"
-            )
+            logTextureFailure("Could not create Metal video textures (format \(currentPixelFormat)): \(error.localizedDescription)")
             return false
         }
-        lumaTexture = newLumaTexture
-        chromaTexture = newChromaTexture
-        return true
     }
 
     private func logTextureFailure(_ message: String) {
@@ -672,53 +660,81 @@ private actor FrameTinkerer {
         }
     }
     
-    func processFrame(_ wrappedSampleBuffer: SendableSampleBuffer) async {
-        let sampleBuffer = wrappedSampleBuffer.value
-        currentPresentationTimestamp = sampleBuffer.presentationTimeStamp
-        nonisolated(unsafe) let sendableSampleBuffer = sampleBuffer // removes the need for @preconcurrency
-        if grabbingFrames {
-            // Afterglow's midpoint is a true bypass, including its source copy.
-            let activeStyle = style == AFTERGLOW_STYLE && styleStrength == 0 ? nil : style
-            if activeStyle != nil || effect != nil || overlayTexture != nil {
-                frameNumber += 1
-                frameNumber %= 600 // restart counter every 600 frames
-                if createTextures(from: sendableSampleBuffer) {
-                    if let commandBuffer = commandQueue?.makeCommandBuffer() {
-                        var styleReady = true
-                        if activeStyle == "VHS" { styleReady = prepareVHS(commandBuffer: commandBuffer) }
-                        if activeStyle == AFTERGLOW_STYLE { styleReady = prepareAfterglow(commandBuffer: commandBuffer) }
-                        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                            if let style = activeStyle, styleReady {
-                                apply(kernel: style, strength: styleStrength, encoder: encoder)
-                            }
-                            if let effect {
-                                apply(kernel: effect, strength: effectStrength, encoder: encoder)
-                            }
-                            if overlayTexture != nil {
-                                imprintOverlay(encoder: encoder)
-                            }
-                            encoder.endEncoding()
-                            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                                commandBuffer.addCompletedHandler { _ in continuation.resume() }
-                                commandBuffer.commit()
-                            }
-                        } else {
-                            logOnce(key: "command-objects", message: "Could not create Metal command objects")
-                        }
-                    } else {
-                        logOnce(key: "command-objects", message: "Could not create Metal command objects")
-                    }
-                }
-            }
-            if wrappedSampleBuffer.sessionID != nil {
-                encodingMailbox.submit(wrappedSampleBuffer)
-            }
-            if OutputMonitorView.frameGate.isEnabled() {
-                OutputMonitorView.enqueue(SendableSampleBuffer(value: sendableSampleBuffer))
-            }
-        }
+    func processFrame(_ input: SendableSampleBuffer) async {
+        currentPresentationTimestamp = input.value.presentationTimeStamp
+        guard grabbingFrames, let output = await renderFrame(input) else { return }
+        if output.sessionID != nil { encodingMailbox.submit(output) }
+        if OutputMonitorView.frameGate.isEnabled() { OutputMonitorView.enqueue(output) }
     }
 
+    /// The original envelope carries the capture clock and stream identity
+    /// through the second mailbox even when the image needs to be replaced.
+    func renderFrame(_ input: SendableSampleBuffer) async -> SendableSampleBuffer? {
+        // Afterglow's midpoint skips its texture copy. Log must still be
+        // converted when all optional styling and overlays are disabled.
+        let activeStyle = style == AFTERGLOW_STYLE && styleStrength == 0 ? nil : style
+        let needsEffects = activeStyle != nil || effect != nil || overlayTexture != nil
+        var output = input
+        if let pixels = input.value.imageBuffer, grader == nil,
+           CVBufferHasAttachment(pixels, kCVImageBufferLogTransferFunctionKey) {
+            dropLogFrame("Unexpected Log frame outside a graded session")
+            return nil
+        }
+        if grader != nil || needsEffects {
+            guard let commands = commandQueue?.makeCommandBuffer() else {
+                if grader == nil {
+                    logOnce(key: "command-objects", message: "Could not create Metal commands for effects")
+                    return input
+                }
+                dropLogFrame("Could not create Metal commands for Apple Log")
+                return nil
+            }
+            var gradedPlanes: MetalVideoPlanes?
+            if let grader {
+                do {
+                    let graded = try grader.encode(input.value, into: commands)
+                    gradedPlanes = graded.planes
+                    output = SendableSampleBuffer(value: graded.sample, receivedAt: input.receivedAt, sessionID: input.sessionID)
+                } catch {
+                    dropLogFrame(error.localizedDescription)
+                    return nil
+                }
+            }
+
+            // Afterglow and VHS take snapshots. Encode their blits only once
+            // the grade is on the command buffer, before the effect dispatch.
+            if needsEffects, createTextures(from: output.value, gradedPlanes: gradedPlanes) {
+                frameNumber = (frameNumber + 1) % 600
+                var styleReady = true
+                if activeStyle == "VHS" { styleReady = prepareVHS(commandBuffer: commands) }
+                if activeStyle == AFTERGLOW_STYLE { styleReady = prepareAfterglow(commandBuffer: commands) }
+                if let encoder = commands.makeComputeCommandEncoder() {
+                    if let activeStyle, styleReady {
+                        apply(kernel: activeStyle, strength: styleStrength, encoder: encoder)
+                    }
+                    if let effect { apply(kernel: effect, strength: effectStrength, encoder: encoder) }
+                    if overlayTexture != nil { imprintOverlay(encoder: encoder) }
+                    encoder.endEncoding()
+                } else {
+                    logOnce(key: "command-objects", message: "Could not create the Metal effects encoder")
+                }
+            }
+            let completed = await withCheckedContinuation { continuation in
+                commands.addCompletedHandler { continuation.resume(returning: $0.status == .completed) }
+                commands.commit()
+            }
+            guard completed || gradedPlanes == nil else {
+                dropLogFrame("GPU failed to convert Apple Log to HLG")
+                return nil
+            }
+        }
+        return output
+    }
+
+    private func dropLogFrame(_ reason: String) {
+        _ = gradingDrops.increment()
+        logOnce(key: "log-grading-\(reason)", message: "Dropped Apple Log frame: \(reason)")
+    }
 }
 
 final class FrameGrabber: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, Sendable {
@@ -741,6 +757,10 @@ final class FrameGrabber: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             await frameTinkerer.processFrame(sampleBuffer)
         }
         super.init()
+    }
+
+    func prepareHDR(_ mode: HDRCaptureMode) async throws {
+        try await frameTinkerer.prepareHDR(mode)
     }
 
     func resetTinkerer() async {
@@ -793,10 +813,11 @@ final class FrameGrabber: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // leaving its queued and in-flight frames untouched.
         frameMailbox.resetDropCount()
         frameTinkerer.resetEncodingDropCount()
+        frameTinkerer.resetGradingDropCount()
         captureDrops.reset()
     }
     func logDroppedFrameCount() {
-        let processingDrops = frameMailbox.snapshot().totalDropped
+        let processingDrops = frameMailbox.snapshot().totalDropped + frameTinkerer.gradingDropCount()
         let encodingDrops = frameTinkerer.encodingDropCount()
         let cameraDrops = captureDrops.count()
         LOG("Stream frame processing: \(cameraDrops + processingDrops + encodingDrops) video frames dropped before encoding (camera: \(cameraDrops), processing queue: \(processingDrops), encoder queue: \(encodingDrops))", level: .info)

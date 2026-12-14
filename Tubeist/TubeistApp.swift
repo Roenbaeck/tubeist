@@ -193,7 +193,7 @@ final class AppState {
     var availableProducts: [String: Product] = [:]
     var lastKnownBrightness: CGFloat = UIScreen.main.brightness
 
-    var activeMonitor: Monitor = DEFAULT_MONITOR
+    var activeMonitor: Monitor = Settings.hdrCaptureMode == .native ? DEFAULT_MONITOR : .output
     func setStreamSessionState(_ state: StreamSessionState) {
         let now = Date()
         if state == .preparing, streamSessionState != .preparing {
@@ -274,7 +274,9 @@ struct TubeistApp: App {
     var body: some Scene {
         WindowGroup {
 #if DEBUG
-            if StreamActivityDemoView.isRequested {
+            if AppleLogProbe.isRequested {
+                AppleLogProbeView()
+            } else if StreamActivityDemoView.isRequested {
                 StreamActivityDemoView()
             } else if HEVC422Probe.isRequested {
                 HEVC422ProbeView()
@@ -289,7 +291,7 @@ struct TubeistApp: App {
         }
         .onChange(of: scenePhase) { oldValue, newValue in
 #if DEBUG
-            guard !HLSUploadReplay.isRequested, !HEVC422Probe.isRequested, !StreamActivityDemoView.isRequested else { return }
+            guard !AppleLogProbe.isRequested, !HLSUploadReplay.isRequested, !HEVC422Probe.isRequested, !StreamActivityDemoView.isRequested else { return }
 #endif
             handleScenePhase(oldValue, newValue)
         }
@@ -434,7 +436,7 @@ struct TubeistApp: App {
     
     init() {
 #if DEBUG
-        if HLSUploadReplay.isRequested || HEVC422Probe.isRequested {
+        if AppleLogProbe.isRequested || HLSUploadReplay.isRequested || HEVC422Probe.isRequested {
             startupAlert = nil
             UIApplication.shared.isIdleTimerDisabled = true
             return
@@ -464,6 +466,9 @@ struct TubeistApp: App {
             }
             if CommandLine.arguments.contains("-reset-buffer-setting") {
                 UserDefaults.standard.removeObject(forKey: "StreamBuffering")
+            }
+            if CommandLine.arguments.contains("-reset-hdr-capture") {
+                UserDefaults.standard.removeObject(forKey: "HDRCaptureMode")
             }
             startupAlert = nil
         }

@@ -306,7 +306,11 @@ struct TubeistView: View {
             effect: $effect
         )
         let capabilities = await CaptureDirector.shared.focusCapabilities()
+        let mode = await CaptureDirector.shared.activeHDRMode()
         guard !Task.isCancelled else { return }
+        if mode != Settings.hdrCaptureMode {
+            fade("Apple Log unavailable. Using Native HDR.")
+        }
         focusCapabilities = capabilities
         if !capabilities.canLock { appState.isFocusLocked = false }
         selectedStabilization = Settings.cameraStabilization ?? "Off"

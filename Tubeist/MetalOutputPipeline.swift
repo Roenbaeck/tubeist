@@ -26,6 +26,17 @@ struct OutputPreviewArguments {
     var lumaCoefficients: SIMD2<Float>
 
     init(pixelBuffer: CVPixelBuffer) throws {
+        guard !CVBufferHasAttachment(pixelBuffer, kCVImageBufferLogTransferFunctionKey),
+              CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String == kCVImageBufferColorPrimaries_ITU_R_2020 as String,
+              CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String else {
+            throw OutputPreviewError.unsupportedFrame
+        }
+        try self.init(yCbCrBuffer: pixelBuffer)
+    }
+
+    // Both the Log input transform and HLG display must respect the camera's
+    // range, packing matrix and chroma siting. Each validates its own transfer.
+    init(yCbCrBuffer pixelBuffer: CVPixelBuffer) throws {
         switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
              kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
@@ -37,9 +48,7 @@ struct OutputPreviewArguments {
         default:
             throw OutputPreviewError.unsupportedFrame
         }
-        guard CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
-              CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) as? String == kCVImageBufferColorPrimaries_ITU_R_2020 as String,
-              CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String else {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) == 2 else {
             throw OutputPreviewError.unsupportedFrame
         }
         // Matrix coefficients describe YCbCr packing, separately from RGB
@@ -80,20 +89,36 @@ struct OutputPreviewArguments {
     }
 }
 
-// Retain the source and its texture views until the GPU finishes reading them.
-// These immutable references are shared only for read-only preview rendering.
-final class MetalOutputFrame: @unchecked Sendable {
+// Retain both texture views and the underlying image through GPU completion.
+// Writes are confined to the frame processor before preview and encoding.
+final class MetalVideoPlanes: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer
     let luma: CVMetalTexture
     let chroma: CVMetalTexture
-    let arguments: OutputPreviewArguments
 
-    init(pixelBuffer: CVPixelBuffer, luma: CVMetalTexture, chroma: CVMetalTexture, arguments: OutputPreviewArguments) {
+    init(_ pixelBuffer: CVPixelBuffer, cache: CVMetalTextureCache, usage: MTLTextureUsage = .shaderRead) throws {
+        let attributes = [kCVMetalTextureUsage: usage.rawValue] as CFDictionary
+        func texture(plane: Int, format: MTLPixelFormat) throws -> CVMetalTexture {
+            var texture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                nil, cache, pixelBuffer, attributes, format,
+                CVPixelBufferGetWidthOfPlane(pixelBuffer, plane),
+                CVPixelBufferGetHeightOfPlane(pixelBuffer, plane), plane, &texture
+            )
+            guard status == kCVReturnSuccess, let texture, CVMetalTextureGetTexture(texture) != nil else {
+                throw OutputPreviewError.texture(status)
+            }
+            return texture
+        }
         self.pixelBuffer = pixelBuffer
-        self.luma = luma
-        self.chroma = chroma
-        self.arguments = arguments
+        luma = try texture(plane: 0, format: .r16Unorm)
+        chroma = try texture(plane: 1, format: .rg16Unorm)
     }
+}
+
+struct MetalOutputFrame: Sendable {
+    let planes: MetalVideoPlanes
+    let arguments: OutputPreviewArguments
 }
 
 // Initialization hands the pipeline to a single preview render queue. Only that
@@ -161,31 +186,15 @@ final class MetalOutputPipeline: @unchecked Sendable {
 
     func prepare(_ pixelBuffer: CVPixelBuffer) throws -> MetalOutputFrame {
         let arguments = try OutputPreviewArguments(pixelBuffer: pixelBuffer)
-        func texture(plane: Int, format: MTLPixelFormat) throws -> CVMetalTexture {
-            var texture: CVMetalTexture?
-            let attributes = [kCVMetalTextureUsage: MTLTextureUsage.shaderRead.rawValue] as CFDictionary
-            let status = CVMetalTextureCacheCreateTextureFromImage(
-                nil, textureCache, pixelBuffer, attributes, format,
-                CVPixelBufferGetWidthOfPlane(pixelBuffer, plane),
-                CVPixelBufferGetHeightOfPlane(pixelBuffer, plane), plane, &texture
-            )
-            guard status == kCVReturnSuccess, let texture, CVMetalTextureGetTexture(texture) != nil else {
-                throw OutputPreviewError.texture(status)
-            }
-            return texture
-        }
-        return try MetalOutputFrame(
-            pixelBuffer: pixelBuffer, luma: texture(plane: 0, format: .r16Unorm),
-            chroma: texture(plane: 1, format: .rg16Unorm), arguments: arguments
-        )
+        return try MetalOutputFrame(planes: MetalVideoPlanes(pixelBuffer, cache: textureCache), arguments: arguments)
     }
 
     func encode(_ frame: MetalOutputFrame, into encoder: MTLRenderCommandEncoder, headroom: CGFloat) {
         var arguments = frame.arguments
         arguments.headroom = Float(headroom.isFinite ? max(1, headroom) : 1)
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(CVMetalTextureGetTexture(frame.luma), index: 0)
-        encoder.setFragmentTexture(CVMetalTextureGetTexture(frame.chroma), index: 1)
+        encoder.setFragmentTexture(CVMetalTextureGetTexture(frame.planes.luma), index: 0)
+        encoder.setFragmentTexture(CVMetalTextureGetTexture(frame.planes.chroma), index: 1)
         encoder.setFragmentBytes(&arguments, length: MemoryLayout<OutputPreviewArguments>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }

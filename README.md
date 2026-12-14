@@ -116,6 +116,14 @@ Choose **Settings → Monitoring → System health bar position** to place the b
 Tubeist derives a bitrate ladder from the selected preset. It reduces quality when uploads fall behind, holds that target while the queue drains, and restores a recently proven bitrate faster than it explores new capacity. Uploads drain continuously. Stay live mode skips older waiting segments when its ten-second allowance is exceeded; preservation mode retains footage up to its chosen limit. Connectivity recovery can wake a waiting network retry immediately. Encoder feedback corrects sustained bitrate overshoot while retaining pictures. See [adaptive delivery](Docs/AdaptiveBitrate.md) for the controller, recovery policy, and verification details.
 
 
+### Experimental HDR capture
+
+Choose **Settings → HDR capture** before streaming or recording. **Native HDR** keeps the iPhone's built-in HLG processing and is the default. **Natural HDR** grades Apple Log with neutral color and a gentle highlight roll-off. **Cinematic HDR** deepens shadows, boosts saturation and starts compressing highlights earlier.
+
+Selecting a grade opens **Output** so you can see what viewers will receive. **Input** shows the camera feed. Both grades use the original Apple Log profile on compatible camera formats. Tubeist reports a fallback to Native HDR if the lens or preset lacks support. All three modes deliver 10-bit HLG/BT.2020. Styles and overlays run after grading. Recordings contain the same graded video as the stream.
+
+For a comparison, use **Record only**, keep the lens, exposure, white balance, frame rate and bitrate consistent, and disable styles and overlays. Try a backlit face, bright signs at night and a move from daylight into shade. Compare the recordings on an HDR display and check the journal for dropped frames. See the [on-device test](#testing-apple-log) for a short performance check.
+
 ## Overlays, styles, and effects
 
 Web overlays can add live graphics and information to the encoded output. Tubeist also includes visual styles and effects that can be combined with overlays while recording or streaming. Some styles and effects are available through an in-app purchase.
@@ -201,6 +209,12 @@ Tubeist's capture, encoding, remuxing, and delivery pipeline is implemented in S
 - [Media comparison tools](Tools/Acceptance/README.md) produce redacted evidence summaries and scan them for credential canaries.
 
 Continuous integration enforces the YouTube-only source boundary, Swift parsing, property-list validation, unit and UI tests, static analysis, Debug and Release builds, and the offline media validators.
+
+### Testing Apple Log
+
+On a supported iPhone with camera permission, launch a Debug build with the `-apple-log-probe` argument. The probe uses the rear wide camera for a few seconds. It checks Native HDR and both grades at 4K60, or 4K30 if needed, and encodes HEVC 4:2:0 at 20 Mbps in memory. It reports camera drops, frame counts, HDR metadata checks and GPU timings after ten warmup frames per grade. It never saves or uploads video. Launch normally to return to the camera controls.
+
+This short test checks the capture and encoding path. Assess sustained temperature, battery drain and playback quality separately. The simulator tests in `AppleLogGradingTests` use a reference chart to check signal levels, chroma, timestamps and processing order.
 
 ## Contributing
 

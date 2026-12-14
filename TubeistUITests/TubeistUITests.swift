@@ -425,6 +425,39 @@ final class TubeistUITests: XCTestCase {
     }
 
     @MainActor
+    func testHDRGradeUsesOutputAndRespectsSaveAndCancel() {
+        let app = launchForUITesting(additionalArguments: ["-reset-hdr-capture", "-Overlays", "[]"])
+        defer {
+            app.terminate()
+            app.launch()
+            app.terminate()
+        }
+        let picker = app.buttons["hdr-capture-mode"]
+        func openPicker(expected: String) {
+            app.buttons["Settings"].tap()
+            XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+            scrollTo(picker, in: app)
+            XCTAssertEqual(picker.value as? String, expected)
+        }
+        openPicker(expected: "Native HDR")
+        picker.tap()
+        app.buttons["Cinematic HDR"].tap()
+        app.buttons["Cancel"].tap()
+        openPicker(expected: "Native HDR")
+        picker.tap()
+        app.buttons["Natural HDR"].tap()
+        let key = app.secureTextFields["YouTube HLS Stream Key"]
+        scrollTo(key, in: app, searchDirection: -1)
+        key.tap()
+        key.typeText("abcd-efgh-1234")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Cancel"].waitForNonExistence(timeout: 5))
+        XCTAssertEqual(app.buttons["Monitor selection"].value as? String, "Output")
+        openPicker(expected: "Natural HDR")
+        app.buttons["Cancel"].tap()
+    }
+
+    @MainActor
     func testUploadBufferDefaultsAndSettingsSaveCancelAndRelaunch() throws {
         let originalOrientation = XCUIDevice.shared.orientation
         XCUIDevice.shared.orientation = .landscapeRight

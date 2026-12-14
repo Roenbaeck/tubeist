@@ -74,6 +74,7 @@ private class DeviceActor {
     private var videoDevice: AVCaptureDevice?
     private var videoInput: AVCaptureDeviceInput?
     private var videoOutput: AVCaptureVideoDataOutput?
+    private(set) var hdrCaptureMode: HDRCaptureMode = .native
     private var frameRate = DEFAULT_FRAMERATE
     private var zoomObservations: [NSKeyValueObservation] = []
     private var zoomReferenceScale: Double?
@@ -213,7 +214,8 @@ private class DeviceActor {
         // Fetch frame rate from settings
         self.frameRate = Settings.selectedPreset.frameRate
 
-        guard let format = videoDevice.findFormat(frameRate: frameRate) else {
+        let requested = Settings.hdrCaptureMode
+        guard let (format, mode) = videoDevice.captureFormat(for: requested, frameRate: frameRate) else {
             throw CaptureSetupError.formatUnavailable
         }
 
@@ -283,7 +285,7 @@ private class DeviceActor {
                 }
                 // Adding the video input resets both frame-duration limits. Apply the
                 // format, HDR color space and cadence together on the attached device.
-                try videoDevice.applyCaptureFormat(format, frameRate: frameRate)
+                try videoDevice.applyCaptureFormat(format, frameRate: frameRate, colorSpace: mode.colorSpace)
                 session.commitTimedConfiguration()
             } catch {
                 for output in addedOutputs { session.removeOutput(output) }
@@ -299,6 +301,12 @@ private class DeviceActor {
             self.videoDevice = videoDevice
             self.videoInput = videoInput
             self.videoOutput = videoOutput
+            hdrCaptureMode = mode
+            if requested != mode {
+                LOG("Apple Log unavailable for this camera and preset. Using Native HDR.", level: .warning)
+            } else {
+                LOG("HDR capture: \(mode.title)", level: .info)
+            }
             self.audioDevice = microphoneDevice
             self.audioInput = audioInput
             self.audioOutput = audioOutput
@@ -657,10 +665,11 @@ private class DeviceActor {
         }
     }
 
-    func startVideoOutput() throws {
+    func startVideoOutput() async throws {
         guard let videoOutput = videoOutput else {
             throw CaptureSetupError.videoOutputUnavailable
         }
+        try await FrameGrabber.shared.prepareHDR(hdrCaptureMode)
         videoOutput.setSampleBufferDelegate(FrameGrabber.shared, queue: PipelineActor.captureCallbackQueue)
         LOG("Starting video output", level: .debug)
     }
@@ -1044,6 +1053,9 @@ final class CaptureDirector: NSObject, Sendable {
     func getResolution() async -> Resolution? {
         await deviceActor.getResolution()
     }
+    func activeHDRMode() async -> HDRCaptureMode {
+        await deviceActor.hdrCaptureMode
+    }
     func frameRateLookup() async -> [Resolution: Double] {
         await deviceActor.frameRateLookup(for: Settings.selectedCamera)
     }
@@ -1186,24 +1198,33 @@ extension AVCaptureDevice {
         }
     }
 
-    func applyCaptureFormat(_ format: AVCaptureDevice.Format, frameRate: Double) throws {
-        guard let range = format.videoSupportedFrameRateRanges.first(where: {
+    func applyCaptureFormat(_ format: AVCaptureDevice.Format, frameRate: Double,
+                            colorSpace: AVCaptureColorSpace = AV_COLOR_SPACE) throws {
+        guard format.supportedColorSpaces.contains(colorSpace),
+              let range = format.videoSupportedFrameRateRanges.first(where: {
             $0.minFrameRate <= frameRate && frameRate <= $0.maxFrameRate
         }) else { throw CaptureSetupError.formatUnavailable }
         let requested = CMTime(seconds: 1 / frameRate, preferredTimescale: 600_000)
         let duration = min(max(requested, range.minFrameDuration), range.maxFrameDuration)
         try withTimedConfigurationLock("Set camera format and frame rate") {
             activeFormat = format
-            activeColorSpace = AV_COLOR_SPACE
+            activeColorSpace = colorSpace
             if isAutoVideoFrameRateEnabled { isAutoVideoFrameRateEnabled = false }
             activeVideoMinFrameDuration = duration
             activeVideoMaxFrameDuration = duration
         }
     }
 
-    func findFormat(frameRate: Double) -> AVCaptureDevice.Format? {
-        let width = (Settings.isInputSyncedWithOutput ? Settings.selectedPreset.width : DEFAULT_CAPTURE_WIDTH)
-        let height = (Settings.isInputSyncedWithOutput ? Settings.selectedPreset.height : DEFAULT_CAPTURE_HEIGHT)
+    func captureFormat(for mode: HDRCaptureMode, frameRate: Double) -> (AVCaptureDevice.Format, HDRCaptureMode)? {
+        if let format = findFormat(frameRate: frameRate, colorSpace: mode.colorSpace) { return (format, mode) }
+        // A saved preference may outlive a lens, frame rate or device change.
+        guard mode != .native, let fallback = findFormat(frameRate: frameRate) else { return nil }
+        return (fallback, .native)
+    }
+
+    func findFormat(frameRate: Double, colorSpace: AVCaptureColorSpace = AV_COLOR_SPACE,
+                    width: Int = Settings.isInputSyncedWithOutput ? Settings.selectedPreset.width : DEFAULT_CAPTURE_WIDTH,
+                    height: Int = Settings.isInputSyncedWithOutput ? Settings.selectedPreset.height : DEFAULT_CAPTURE_HEIGHT) -> AVCaptureDevice.Format? {
         LOG("Searching for best capture format with resolution \(width)x\(height) and \(frameRate) FPS.", level: .debug)
         var candidates: [CaptureFormatCandidate] = []
         let pixelFormats = [
@@ -1227,7 +1248,7 @@ extension AVCaptureDevice {
                        let frameRateRange = captureFormat.videoSupportedFrameRateRanges
                            .filter({ $0.minFrameRate <= frameRate && $0.maxFrameRate >= frameRate })
                            .min(by: { $0.maxFrameRate < $1.maxFrameRate }),
-                       captureFormat.supportedColorSpaces.contains(AV_COLOR_SPACE) {
+                       captureFormat.supportedColorSpaces.contains(colorSpace) {
                         candidates.append(
                             CaptureFormatCandidate(
                                 width: Int(dimensions.width),

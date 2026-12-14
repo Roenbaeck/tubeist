@@ -241,6 +241,7 @@ private struct AppliedSettingsSnapshot {
     let record: Bool
     let highlightsEnabled: Bool
     let inputSyncsWithOutput: Bool
+    let hdrCaptureMode: HDRCaptureMode
     let streamBuffering: StreamBuffering
     let prefers422Chroma: Bool
     let areSystemMetricsAtTop: Bool
@@ -286,6 +287,7 @@ private struct AppliedSettingsSnapshot {
             record: Settings.record,
             highlightsEnabled: Settings.highlightsEnabled,
             inputSyncsWithOutput: Settings.isInputSyncedWithOutput,
+            hdrCaptureMode: Settings.hdrCaptureMode,
             streamBuffering: Settings.streamBuffering,
             prefers422Chroma: Settings.prefers422Chroma,
             areSystemMetricsAtTop: Settings.areSystemMetricsAtTop,
@@ -317,6 +319,7 @@ private struct AppliedSettingsSnapshot {
             record: Settings.record,
             highlightsEnabled: Settings.highlightsEnabled,
             inputSyncsWithOutput: Settings.isInputSyncedWithOutput,
+            hdrCaptureMode: Settings.hdrCaptureMode,
             streamBuffering: Settings.streamBuffering,
             prefers422Chroma: Settings.prefers422Chroma,
             areSystemMetricsAtTop: Settings.areSystemMetricsAtTop,
@@ -347,6 +350,7 @@ private struct AppliedSettingsSnapshot {
         Settings.record = record
         Settings.highlightsEnabled = highlightsEnabled
         Settings.isInputSyncedWithOutput = inputSyncsWithOutput
+        Settings.hdrCaptureMode = hdrCaptureMode
         Settings.streamBuffering = streamBuffering
         Settings.prefers422Chroma = prefers422Chroma
         Settings.areSystemMetricsAtTop = areSystemMetricsAtTop
@@ -400,6 +404,7 @@ struct SettingsView: View {
     @State private var highlightsEnabled = Settings.highlightsEnabled
     @State private var streamBuffering = Settings.streamBuffering
     @State private var inputSyncsWithOutput: Bool = Settings.isInputSyncedWithOutput
+    @State private var hdrCaptureMode = Settings.hdrCaptureMode
     @State private var prefers422Chroma: Bool = Settings.prefers422Chroma
     @State private var areSystemMetricsAtTop = Settings.areSystemMetricsAtTop
     @State private var measuredBandwidth: Int = Settings.measuredBandwidth
@@ -557,6 +562,9 @@ struct SettingsView: View {
                                 youtubeService.errorMessage = nil
                                 saveErrorMessage = nil
                                 appState.activityPreferences = .saved
+                                if hdrCaptureMode != .native, previousSettings?.hdrCaptureMode != hdrCaptureMode {
+                                    appState.activeMonitor = .output
+                                }
                                 applySavedYouTubeStatus(previousStreamKey: previousSettings?.streamKey)
                                 presentationMode.wrappedValue.dismiss()
                             } catch {
@@ -1310,6 +1318,30 @@ struct SettingsView: View {
         }
 
         Section {
+            Picker("HDR capture", selection: $hdrCaptureMode) {
+                ForEach(HDRCaptureMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .accessibilityIdentifier("hdr-capture-mode")
+            .accessibilityValue(hdrCaptureMode.title)
+        } header: {
+            Text("HDR capture (experimental)")
+        } footer: {
+            switch hdrCaptureMode {
+            case .native:
+                Text("Use the iPhone’s built-in HLG processing. This is the default and uses the least GPU power.")
+            case .natural:
+                Text("Grade Apple Log to HLG with neutral color and a gentle transition into bright highlights.")
+            case .cinematic:
+                Text("Grade Apple Log to HLG with deeper shadows, richer color and softer highlights.")
+            }
+            if hdrCaptureMode != .native {
+                Text("Output shows the grade. Input shows the camera feed. Tubeist uses Native HDR if this camera or preset lacks Apple Log support.")
+            }
+        }
+
+        Section {
             Toggle("Input resolution syncs with output resolution", isOn: $inputSyncsWithOutput)
         } footer: {
             if inputSyncsWithOutput {
@@ -1892,6 +1924,7 @@ struct SettingsView: View {
         Settings.record = record
         Settings.highlightsEnabled = highlightsEnabled
         Settings.isInputSyncedWithOutput = inputSyncsWithOutput
+        Settings.hdrCaptureMode = hdrCaptureMode
         Settings.streamBuffering = streamBuffering
         Settings.prefers422Chroma = prefers422Chroma
         Settings.areSystemMetricsAtTop = areSystemMetricsAtTop
@@ -2084,6 +2117,10 @@ final class Settings: Sendable {
         set {
             UserDefaults.standard.set(newValue, forKey: "Prefers422Chroma")
         }
+    }
+    static var hdrCaptureMode: HDRCaptureMode {
+        get { UserDefaults.standard.string(forKey: "HDRCaptureMode").flatMap(HDRCaptureMode.init(rawValue:)) ?? .native }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "HDRCaptureMode") }
     }
     static var isInputSyncedWithOutput: Bool {
         get {

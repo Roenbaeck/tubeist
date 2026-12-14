@@ -1068,3 +1068,73 @@ fragment float4 outputPreviewFragment(
     }
     return float4(light, 1);
 }
+
+// ----================== APPLE LOG CAPTURE ==================----
+// Inverse transfer from the Apple Log Profile white paper. Apply per RGB
+// channel after unpacking Y'CbCr. Log 2 has different primaries.
+float3 appleLogScene(float3 signal) {
+    constexpr float r0 = -0.05641088, rt = 0.01, c = 47.28711236;
+    constexpr float transition = c * (rt - r0) * (rt - r0);
+    float3 toe = sqrt(max(signal, 0.0) / c) + r0;
+    float3 logPart = exp2((signal - 0.69336945) / 0.08550479) - 0.00964052;
+    return max(select(toe, logPart, signal >= transition), 0.0);
+}
+
+float3 gradeAppleLog(float3 signal, bool cinematic) {
+    float3 scene = appleLogScene(signal);
+    if (cinematic) {
+        // Pivot contrast at 18% gray. Keep neutral colors neutral and add
+        // a little saturation before the highlights start to compress.
+        float luma = dot(scene, imprintLumaWeights);
+        scene = max(mix(float3(luma), scene, 1.09), 0.0);
+        scene *= 1.0 + 0.14 * (luma - 0.18) / (luma + 0.09);
+    }
+    // Natural places unit reflectance at 75% HLG (~203 nit diffuse white).
+    // Compress all channels together to preserve hue in saturated lights.
+    float3 light = 0.26496 * scene;
+    float peak = max(light.r, max(light.g, light.b));
+    float knee = cinematic ? 0.17 : 0.26496;
+    if (peak > knee) {
+        float excess = peak - knee;
+        float rolled = knee + excess / (1.0 + (cinematic ? 0.98 : 1.04) * excess);
+        light *= min(rolled, 1.0) / peak;
+    }
+    return float3(imprintHLGEncode(light.r), imprintHLGEncode(light.g), imprintHLGEncode(light.b));
+}
+
+kernel void appleLogToHLG(constant OutputPreviewArguments &args [[buffer(0)]],
+                          constant uint &cinematic [[buffer(1)]],
+                          texture2d<float, access::read> srcY [[texture(0)]],
+                          texture2d<float, access::sample> srcC [[texture(1)]],
+                          texture2d<float, access::write> dstY [[texture(2)]],
+                          texture2d<float, access::write> dstC [[texture(3)]],
+                          uint2 cell [[thread_position_in_grid]]) {
+    constexpr sampler linearChroma(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr float codes = 65535.0 / 64.0;
+    uint2 size(srcY.get_width(), srcY.get_height());
+    uint2 block(2, srcC.get_height() == size.y ? 1 : 2);
+    float kr = args.lumaCoefficients.x, kb = args.lumaCoefficients.y;
+    float2 chroma = 0;
+    uint count = 0;
+    // Each thread owns one output chroma sample. Reconstruct the camera
+    // chroma at each luma position and average only after the nonlinear grade.
+    for (uint y = 0; y < block.y; ++y) {
+        for (uint x = 0; x < block.x; ++x) {
+            uint2 p = cell * block + uint2(x, y);
+            if (any(p >= size)) continue;
+            float2 uv = (float2(p) + 0.5) / float2(size) + args.chromaOffset;
+            float luma = (srcY.read(p).r * codes - args.lumaOffset) / args.lumaRange;
+            float2 cbcr = (srcC.sample(linearChroma, uv).rg * codes - 512.0) / args.chromaRange;
+            float r = luma + 2.0 * (1.0 - kr) * cbcr.y;
+            float b = luma + 2.0 * (1.0 - kb) * cbcr.x;
+            float g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
+            float3 rgb = gradeAppleLog(float3(r, g, b), cinematic != 0);
+            float hlgY = dot(rgb, imprintLumaWeights);
+            dstY.write(quantize10Bit((64.0 + 876.0 * hlgY) / codes), p);
+            chroma += (rgb.br - hlgY) / (2.0 * (1.0 - imprintLumaWeights.br));
+            ++count;
+        }
+    }
+    float2 outC = (512.0 + 896.0 * chroma / float(count)) / codes;
+    dstC.write(float4(quantize10Bit(outC.x), quantize10Bit(outC.y), 0, 0), cell);
+}
