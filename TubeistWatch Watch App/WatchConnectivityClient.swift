@@ -96,12 +96,15 @@ final class WatchConnectivityClient: NSObject, WCSessionDelegate {
         // a bare top-level enum, since a plist's root must be a container.
         var message = [WatchCommand.key: command.rawValue]
         if let id = snapshot.sessionID { message[WatchCommand.sessionIDKey] = id.uuidString }
-        WCSession.default.sendMessage(message, replyHandler: { [weak self] reply in
+        // WatchConnectivity calls both handlers on its own background queue.
+        // Without @Sendable they inherit this class's main-actor isolation, and
+        // Swift stops the app as soon as either one runs there.
+        WCSession.default.sendMessage(message, replyHandler: { @Sendable [weak self] reply in
             let data = reply[Self.payloadKey] as? Data
             Task { @MainActor in
                 self?.handle(replyData: data)
             }
-        }, errorHandler: { [weak self] error in
+        }, errorHandler: { @Sendable [weak self] error in
             Task { @MainActor in
                 self?.lastErrorMessage = error.localizedDescription
             }
