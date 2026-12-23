@@ -200,10 +200,18 @@ Stop drains saved media in order before publishing ENDLIST, subject to the exist
 120-second upload shutdown deadline. Successful uploads, discards, cancellation,
 replacement and failure remove temporary files. The first disk-buffer session in
 a new process clears abandoned cache directories. This is not cross-launch stream
-recovery or a local recording. Disk write/read failures stop uploads with a visible
-error rather than silently losing saved segments. A larger phone queue cannot
-feed YouTube during a complete connection outage or guarantee how YouTube plays
-late-arriving media.
+recovery or a local recording. A larger phone queue cannot feed YouTube during a
+complete connection outage or guarantee how YouTube plays late-arriving media.
+
+A disk failure must not end a healthy broadcast. When a segment cannot be saved,
+hold the newest footage in RAM within the Stay live limits (10 seconds, 30
+fragments), keep uploading footage saved earlier, and try the disk again for every
+later segment. A saved segment that cannot be read back is skipped. Either loss is
+counted and marked as a discontinuity where the footage is missing, and the first
+problem in a session shows an alert. Failing to create the cache directory still
+stops Start. Before Start, low free space shows an advisory alert when a recording
+has under 10 minutes of space at the preset's bitrate, or when preservation has
+less than twice its selected duration.
 
 Overflow blocks increases for 20 seconds and invalidates proven-quality memory.
 It does not reset throughput history. Production transport uses a 10-second

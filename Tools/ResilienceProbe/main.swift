@@ -52,6 +52,7 @@ import Foundation
                 return 100 + capturedAt + (capturedAt >= 3 ? 3 : 0)
             }
             // Stabilization changes delivery latency, not the common capture clock.
+            if scenario == (video ? "video-latency-step" : "audio-latency-step"), time >= 3 { return 100 + time - 0.4 }
             let videoDelay = scenario == "stabilization-changes" && video
                 ? (time >= 24 ? 0.6 : time >= 15 ? 1.2 : 0.0) : 0.0
             return 100 + time - videoDelay
@@ -69,6 +70,10 @@ import Foundation
             if scenario == "long-recovery" { return (3..<30).contains(time) }
             if scenario == "late-watchdog-recovery" { return (3..<64).contains(time) }
             if scenario == "short-gaps" { return time >= 2 && time < 2.2 }
+            // A brief reconfiguration pause, after which delivery stays later.
+            if scenario == (video ? "video-latency-step" : "audio-latency-step") { return (3..<3.5).contains(time) }
+            // The app is suspended for three seconds and loses its encoder.
+            if scenario == "encoder-loss-suspended" { return (3..<6).contains(time) }
             if scenario == "audio-pool-startup" { return video && time < 2.5 }
             if scenario == "audio-pool-recovery" { return video && (3..<8).contains(time) }
             if scenario == "stabilization-changes" {
@@ -91,6 +96,11 @@ import Foundation
                 try await pipeline.appendAudio(retime(pcm, to: 103))
                 try await pipeline.appendAudio(retime(pcm, to: 106))
                 precondition(pipeline.captureState == .recovering)
+            }
+            if scenario.hasPrefix("encoder-loss"), frame == (scenario == "encoder-loss-at-stop" ? totalFrames - 1 : 90) {
+                pipeline.simulateVideoEncoderLoss()
+                // Stop can begin before another frame reveals the loss.
+                if scenario == "encoder-loss-at-stop" { break }
             }
             while Double(audioOffset) / rate <= time {
                 let audioTime = Double(audioOffset) / rate
@@ -129,6 +139,12 @@ import Foundation
                     throw MediaEncodingError.invalid("Capture did not recover after stabilization change at \(time)s")
                 }
             }
+            if scenario.hasSuffix("-latency-step"), pipeline.captureState == .recovering {
+                throw MediaEncodingError.invalid("Media that arrived later, but kept arriving, was treated as a stall at \(time)s")
+            }
+            if scenario.hasPrefix("encoder-loss"), time >= 7, pipeline.captureState != .healthy {
+                throw MediaEncodingError.invalid("Capture did not recover after losing the encoder at \(time)s")
+            }
             if scenario == "audio-delivery-lag" {
                 if (0.25..<3).contains(time), pipeline.captureState != .healthy {
                     throw MediaEncodingError.invalid("Ordinary audio delivery lag incorrectly started recovery")
@@ -160,7 +176,8 @@ import Foundation
         try collector.save(to: folder.appendingPathComponent("recording.mp4"))
         let metrics = await sink.metrics()
         if ["both-stall", "mono-recovery", "long-recovery", "audio-stall", "video-stall", "clock-reset",
-            "stabilization-changes", "audio-delivery-lag", "late-watchdog-recovery", "recovery-audio-gap"].contains(scenario) {
+            "stabilization-changes", "audio-delivery-lag", "late-watchdog-recovery", "recovery-audio-gap",
+            "encoder-loss", "encoder-loss-suspended"].contains(scenario) {
             precondition(recoveryObserved, "Did not exercise coordinated capture recovery")
         }
         if scenario == "network-overflow" {

@@ -97,7 +97,9 @@ excess when the buffer fills, and drains the remaining footage on Stop within th
 shutdown time limit. On weak links, the emergency video rate adapts to measured
 bandwidth after reserving room for audio, overhead and draining queued footage.
 This can also lower quality in simultaneous recordings. Tap **Save** to apply the choice to the next stream. Temporary
-buffer files are cleaned up automatically; they are not a saved recording.
+buffer files are cleaned up automatically; they are not a saved recording. If the
+iPhone's storage fills up, the stream continues with a shorter buffer in memory
+and Tubeist warns that some footage may be lost.
 
 ## Camera interface
 
