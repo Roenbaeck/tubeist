@@ -12,7 +12,11 @@ private actor OverlayOutput {
 @MainActor
 @Suite(.serialized)
 struct OverlayRecoveryTests {
-    private let retryPolicy = OverlayRetryPolicy(initialDelay: 0.05, maximumDelay: 0.1, requestTimeout: 10)
+    /// WebKit can take over 20 seconds to launch on a busy simulator. A shorter
+    /// request timeout would then retry correctly, but shift every fixture's
+    /// replies and request counts. Timeouts have their own test and policy.
+    private static let startupAllowance: TimeInterval = 60
+    private let retryPolicy = OverlayRetryPolicy(initialDelay: 0.05, maximumDelay: 0.1, requestTimeout: Self.startupAllowance)
 
     @Test func nearbyPackageReceivesUpdatesInPlaceAndReplaysAfterReload() async throws {
         let page = """
@@ -37,7 +41,7 @@ struct OverlayRecoveryTests {
         let window = display(webView)
         defer { window.isHidden = true; overlay.prepareForRemoval() }
         overlay.setNearbyPayload(#"{"label":"first"}"#)
-        try await waitUntil {
+        try await waitForStartup {
             try await webView.evaluateJavaScript("document.getElementById('output').textContent") as? String == "first"
         }
         let firstInstance = try await webView.evaluateJavaScript("window.instance") as? Double
@@ -475,7 +479,7 @@ struct OverlayRecoveryTests {
         defer { window.isHidden = true }
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil { try await webView.evaluateJavaScript("document.title") as? String == "Recovered" }
+        try await waitForStartup { try await webView.evaluateJavaScript("document.title") as? String == "Recovered" }
         try await waitUntil { overlay.getOverlayImage() != nil }
         #expect(overlay.getWebView() === webView)
         #expect(server.requests.count == 3)
@@ -496,7 +500,7 @@ struct OverlayRecoveryTests {
         let webView = overlay.createWebView(width: 320, height: 180)
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil { try await webView.evaluateJavaScript("document.title") as? String == "After timeout" }
+        try await waitForStartup { try await webView.evaluateJavaScript("document.title") as? String == "After timeout" }
         #expect(server.requests.count == 2)
     }
 
@@ -515,7 +519,7 @@ struct OverlayRecoveryTests {
         defer { window.isHidden = true }
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil {
+        try await waitForStartup {
             try await webView.evaluateJavaScript("document.images.length === 1 && document.images[0].naturalWidth > 0") as? Bool == true
         }
         try await waitUntil { overlay.getOverlayImage() != nil }
@@ -530,7 +534,7 @@ struct OverlayRecoveryTests {
         let webView = overlay.createWebView(width: 320, height: 180)
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil { try await webView.evaluateJavaScript("document.title") as? String == "First" }
+        try await waitForStartup { try await webView.evaluateJavaScript("document.title") as? String == "First" }
         overlay.webViewWebContentProcessDidTerminate(webView)
         try await waitUntil { try await webView.evaluateJavaScript("document.title") as? String == "Second" }
         webView.reload()
@@ -548,12 +552,12 @@ struct OverlayRecoveryTests {
         let server = try OverlayHTTPTestServer(replies: [.stall, .html("Replacement")])
         try await server.start()
         defer { server.stop() }
-        let policy = OverlayRetryPolicy(initialDelay: 0.05, maximumDelay: 0.1, requestTimeout: 10)
+        let policy = OverlayRetryPolicy(initialDelay: 0.05, maximumDelay: 0.1, requestTimeout: Self.startupAllowance)
         let overlay = Overlay(url: server.url, bundler: OverlayBundler(), retryPolicy: policy)
         let webView = overlay.createWebView(width: 320, height: 180)
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil { server.requests.count == 1 }
+        try await waitForStartup { server.requests.count == 1 }
         overlay.reload()
         try await waitUntil { try await webView.evaluateJavaScript("document.title") as? String == "Replacement" }
         try await Task.sleep(for: .milliseconds(300))
@@ -564,12 +568,12 @@ struct OverlayRecoveryTests {
         let server = try OverlayHTTPTestServer(replies: [.status(503)])
         try await server.start()
         defer { server.stop() }
-        let policy = OverlayRetryPolicy(initialDelay: 0.5, maximumDelay: 0.5, requestTimeout: 10)
+        let policy = OverlayRetryPolicy(initialDelay: 0.5, maximumDelay: 0.5, requestTimeout: Self.startupAllowance)
         let overlay = Overlay(url: server.url, bundler: OverlayBundler(), retryPolicy: policy)
         let webView = overlay.createWebView(width: 320, height: 180)
         defer { overlay.prepareForRemoval() }
 
-        try await waitUntil { server.requests.count == 1 && !webView.isLoading }
+        try await waitForStartup { server.requests.count == 1 && !webView.isLoading }
         overlay.prepareForRemoval()
         try await Task.sleep(for: .milliseconds(800))
         #expect(server.requests.count == 1)
@@ -581,7 +585,7 @@ struct OverlayRecoveryTests {
         let server = try OverlayHTTPTestServer(replies: [.html("Good overlay"), .status(503)])
         try await server.start()
         defer { server.stop() }
-        let policy = OverlayRetryPolicy(initialDelay: 0.5, maximumDelay: 0.5, requestTimeout: 10)
+        let policy = OverlayRetryPolicy(initialDelay: 0.5, maximumDelay: 0.5, requestTimeout: Self.startupAllowance)
         let overlay = Overlay(url: server.url, bundler: OverlayBundler(), retryPolicy: policy)
         let webView = overlay.createWebView(width: 320, height: 180)
         let window = display(webView)
@@ -610,7 +614,7 @@ struct OverlayRecoveryTests {
         Settings.overlaysData = try JSONEncoder().encode([OverlaySetting(url: server.url.absoluteString)])
         let output = OverlayOutput()
         let bundler = OverlayBundler { await output.publish($0) }
-        let policy = OverlayRetryPolicy(initialDelay: 30, maximumDelay: 30, requestTimeout: 10)
+        let policy = OverlayRetryPolicy(initialDelay: 30, maximumDelay: 30, requestTimeout: Self.startupAllowance)
         let overlay = Overlay(url: server.url, bundler: bundler, retryPolicy: policy)
         await bundler.addOverlay(url: server.url, overlay: overlay)
         let webView = overlay.createWebView(width: 320, height: 180)
@@ -652,9 +656,9 @@ struct OverlayRecoveryTests {
         await bundler.addOverlay(url: firstServer.url, overlay: first)
         await bundler.addOverlay(url: secondServer.url, overlay: second)
         await bundler.addOverlay(url: removedServer.url, overlay: removed)
-        try await waitUntil { try await firstView.evaluateJavaScript("document.title") as? String == "First before" }
-        try await waitUntil { try await secondView.evaluateJavaScript("document.title") as? String == "Second before" }
-        try await waitUntil { try await removedView.evaluateJavaScript("document.title") as? String == "Removed" }
+        try await waitForStartup { try await firstView.evaluateJavaScript("document.title") as? String == "First before" }
+        try await waitForStartup { try await secondView.evaluateJavaScript("document.title") as? String == "Second before" }
+        try await waitForStartup { try await removedView.evaluateJavaScript("document.title") as? String == "Removed" }
 
         // The applied settings determine which pages reload, even if a removed
         // view is still registered while SwiftUI finishes updating the stack.
@@ -673,12 +677,12 @@ struct OverlayRecoveryTests {
         try await server.start()
         defer { server.stop() }
         let bundler = OverlayBundler()
-        let policy = OverlayRetryPolicy(initialDelay: 30, maximumDelay: 30, requestTimeout: 10)
+        let policy = OverlayRetryPolicy(initialDelay: 30, maximumDelay: 30, requestTimeout: Self.startupAllowance)
         let overlay = Overlay(url: server.url, bundler: bundler, retryPolicy: policy)
         let webView = overlay.createWebView(width: 320, height: 180)
         defer { overlay.prepareForRemoval() }
         await bundler.addOverlay(url: server.url, overlay: overlay)
-        try await waitUntil { server.requests.count == 1 && !webView.isLoading }
+        try await waitForStartup { server.requests.count == 1 && !webView.isLoading }
 
         await bundler.reloadOverlays(in: [server.url])
         // The 15s test deadline is shorter than the scheduled 30s retry.
@@ -701,7 +705,12 @@ struct OverlayRecoveryTests {
         // Each fixture starts fresh WebKit processes. Hosted simulators can
         // take longer than 15s to produce the first snapshot under load. Keep
         // that startup allowance separate from the live-change/retry deadlines.
-        try await waitUntil(timeout: .seconds(60)) { overlay.getOverlayImage() != nil }
+        try await waitForStartup { overlay.getOverlayImage() != nil }
+    }
+
+    /// For the first condition of a fixture, which includes launching WebKit.
+    private func waitForStartup(_ condition: @MainActor () async throws -> Bool) async throws {
+        try await waitUntil(timeout: .seconds(Self.startupAllowance), condition)
     }
 
     private func waitUntil(timeout: Duration = .seconds(15),

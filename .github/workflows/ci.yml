@@ -1,6 +1,8 @@
 name: Tubeist CI
 
 on:
+  # Lets a run that never got a runner be repeated without another commit.
+  workflow_dispatch:
   pull_request:
   push:
     branches:
@@ -8,8 +10,10 @@ on:
       - codex/direct-youtube-hls
       - feature/videotoolbox-adaptive-streaming
 
+# A newer push replaces the run of the same pull request. Every pushed commit
+# keeps its own run, so a release commit is never left untested.
 concurrency:
-  group: tubeist-${{ github.ref }}
+  group: tubeist-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 # The output monitor's HDR preference requires the iOS 26 SDK.
