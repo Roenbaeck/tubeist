@@ -40,6 +40,8 @@ enum StreamBufferError: LocalizedError, CustomStringConvertible {
 /// transaction; the uploader then owns its immutable bytes through all retries.
 struct BufferedStreamFragment {
     private let metadata: Fragment
+    /// Media waiting directly before this fragment was discarded.
+    var followsGap = false
     let fileURL: URL?
     let byteCount: Int
     var sequence: Int { metadata.sequence }
@@ -55,19 +57,21 @@ struct BufferedStreamFragment {
     }
 
     func read() throws -> Fragment {
-        guard let fileURL else { return metadata }
-        guard let data = try? Data(contentsOf: fileURL), data.count == byteCount else {
-            throw StreamBufferError.unreadable
+        var data = metadata.segment
+        if let fileURL {
+            guard let saved = try? Data(contentsOf: fileURL), saved.count == byteCount else {
+                throw StreamBufferError.unreadable
+            }
+            data = saved
         }
         return Fragment(sequence: sequence, segment: data, duration: duration,
-                        discontinuity: metadata.discontinuity, type: type, container: metadata.container)
+                        discontinuity: metadata.discontinuity || followsGap, type: type, container: metadata.container)
     }
 
-    func removeFile() throws {
-        if let fileURL {
-            do { try FileManager.default.removeItem(at: fileURL) }
-            catch { throw StreamBufferError.storageUnavailable }
-        }
+    /// Best effort. The session's folder is removed as a whole when it ends, so
+    /// a leftover file only costs space and must not interrupt the stream.
+    func removeFile() {
+        if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
     }
 }
 

@@ -657,6 +657,12 @@ final class Streamer: Sendable {
         }
     }
 
+    /// The stream itself is healthy and continues, so this only informs.
+    private func handleUploadBufferProblem(_ message: String, sessionID: UUID) async {
+        guard await streamingActor.sessionID == sessionID else { return }
+        await streamingActor.presentAlert(message)
+    }
+
     func handleCaptureSessionInterruption(reason: Int? = nil) async {
         let state = await streamingActor.sessionState()
         switch state {
@@ -1026,6 +1032,15 @@ final class Streamer: Sendable {
     private func prepareEncodedOutput(
         streamID: String, sessionID: UUID, plan: StreamOutputPlan
     ) async throws -> (serviceName: String, restart: PlannedStreamSelection?) {
+        if let warning = StorageForecast.current()?.warning(
+            recordsLocally: plan.recordsLocally,
+            buffering: plan.streamsToYouTube ? Settings.streamBuffering : .stayLive
+        ) {
+            // The privacy manifest allows showing free space, not exporting it
+            // in a Journal the user may share.
+            LOG("Free storage is low for the selected outputs", level: .warning)
+            await streamingActor.presentAlert(warning)
+        }
         var serviceName = Settings.youtubeBroadcastPreferences?.title ?? MPEGTransportStreamMuxer.defaultServiceName
         guard plan.streamsToYouTube else {
             await EncodedOutputRouter.shared.prepareForRecordingOnly()
@@ -1043,7 +1058,8 @@ final class Streamer: Sendable {
                 endpoint: endpoint, sessionIdentifier: streamID,
                 userAgent: "Apple / \(model) / Tubeist-\(Bundle.main.appVersion ?? "unknown")",
                 serviceName: serviceName,
-                reportUploadsStopped: { [self] in await handleYouTubeUploadFailure($0, sessionID: sessionID) }
+                reportUploadsStopped: { [self] in await handleYouTubeUploadFailure($0, sessionID: sessionID) },
+                reportBufferProblem: { [self] in await handleUploadBufferProblem($0, sessionID: sessionID) }
             )
             return (serviceName, nil)
         }
@@ -1103,7 +1119,8 @@ final class Streamer: Sendable {
             userAgent: userAgent,
             serviceName: serviceName,
             endingPolicy: endingPolicy,
-            reportUploadsStopped: { [self] in await handleYouTubeUploadFailure($0, sessionID: sessionID) }
+            reportUploadsStopped: { [self] in await handleYouTubeUploadFailure($0, sessionID: sessionID) },
+            reportBufferProblem: { [self] in await handleUploadBufferProblem($0, sessionID: sessionID) }
         )
         var healthTarget = signedInPreparation?.healthTarget
         healthTarget?.playlistFilename = playlistFilename

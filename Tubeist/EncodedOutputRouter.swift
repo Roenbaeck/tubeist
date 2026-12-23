@@ -103,6 +103,8 @@ actor YouTubeHLSStreamSink {
     private var needsLiveCatchup = false
     private var uploadNow: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var reportUploadsStopped: @Sendable (any Error) async -> Void = { _ in }
+    private var reportBufferProblem: @Sendable (String) async -> Void = { _ in }
+    private var hasReportedBufferProblem = false
 #if DEBUG
     private var acceptanceSessionIdentifier = ""
     private var dropReportingTask: Task<Void, Never>?
@@ -122,7 +124,8 @@ actor YouTubeHLSStreamSink {
         retryPolicy: YouTubeHLSRetryPolicy = .default,
         sleeper: @escaping YouTubeHLSUploader.Sleeper = { try await Task.sleep(for: $0) },
         uploadNow: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        reportUploadsStopped: @escaping @Sendable (any Error) async -> Void = { _ in }
+        reportUploadsStopped: @escaping @Sendable (any Error) async -> Void = { _ in },
+        reportBufferProblem: @escaping @Sendable (String) async -> Void = { _ in }
     ) async throws -> String {
         sessionGeneration &+= 1
         let generation = sessionGeneration
@@ -132,6 +135,8 @@ actor YouTubeHLSStreamSink {
         uploadWatchdog = nil
         self.uploadNow = uploadNow
         self.reportUploadsStopped = reportUploadsStopped
+        self.reportBufferProblem = reportBufferProblem
+        hasReportedBufferProblem = false
         processingTask = nil
         uploader = nil
         isPrepared = false
@@ -221,15 +226,13 @@ actor YouTubeHLSStreamSink {
                 try trimPreservedMedia()
                 // The idle worker takes this fragment directly. Only footage
                 // waiting behind another transaction needs disk storage.
-                if isProcessing {
-                    queue[queue.count - 1] = try diskBuffer.store(fragment)
-                }
+                if isProcessing { saveNewestMedia(fragment, to: diskBuffer) }
             } else {
                 if queue.count >= Self.maximumQueuedFragments ||
                     queue.reduce(fragment.duration, { $0 + $1.duration }) > Self.maximumQueuedDuration ||
                     uploadWouldExceedLiveLatency(adding: fragment) {
                     needsLiveCatchup = true
-                    try discardQueuedMedia(before: fragment.type == .finalization
+                    discardQueuedMedia(before: fragment.type == .finalization
                         ? (queue.lastIndex(where: { $0.type == .separable }) ?? 0) : queue.count)
                 }
                 queue.append(BufferedStreamFragment(fragment))
@@ -273,11 +276,48 @@ actor YouTubeHLSStreamSink {
             end += 1
         }
         guard !exceedsBudget() else { throw StreamBufferError.oversized }
-        try discardQueuedMedia(before: end)
+        discardQueuedMedia(before: end)
     }
 
-    private func discardQueuedMedia(before endIndex: Int) throws {
-        guard endIndex > 0 else { return }
+    /// A full or failing disk must not end a healthy broadcast. Hold the newest
+    /// footage in memory instead, within the same limits as Stay live. Footage
+    /// saved earlier is still uploaded, and every later fragment tries the disk
+    /// again, so preservation resumes once there is space.
+    private func saveNewestMedia(_ fragment: Fragment, to diskBuffer: StreamDiskBuffer) {
+        do { queue[queue.count - 1] = try diskBuffer.store(fragment) }
+        catch {
+            noteBufferProblem(error)
+            while true {
+                let inMemory = queue.indices.filter { queue[$0].fileURL == nil && queue[$0].type != .initialization }
+                guard inMemory.count > Self.maximumQueuedFragments ||
+                        inMemory.reduce(0, { $0 + queue[$1].duration }) > Self.maximumQueuedDuration,
+                      let oldest = inMemory.first,
+                      oldest < queue.lastIndex(where: { $0.type == .separable }) ?? 0 else { return }
+                discardQueuedMedia(in: oldest..<(oldest + 1), reason: "limit memory use while storage is unavailable")
+            }
+        }
+    }
+
+    /// The user chose to preserve footage, so say once that some may be lost.
+    private func noteBufferProblem(_ error: any Error) {
+        LOG("Upload buffering problem: \(error)", level: .warning)
+        guard !hasReportedBufferProblem else { return }
+        hasReportedBufferProblem = true
+        let report = reportBufferProblem
+        Task {
+            await report("Tubeist can't use this iPhone's storage for footage waiting to upload. The stream continues, but some footage may be lost while uploads are slow. Check the iPhone's free storage.")
+        }
+    }
+
+    private func discardQueuedMedia(before endIndex: Int) {
+        discardQueuedMedia(in: 0..<endIndex, reason: buffering.preservesFootage
+            ? "stay within the footage buffer limit" : "recover live latency after overflow")
+    }
+
+    private func discardQueuedMedia(in range: Range<Int>, reason: String) {
+        guard !range.isEmpty else { return }
+        let keepsOlderMedia = queue[..<range.lowerBound].contains { $0.type != .initialization }
+        var next: Int?
         var discarded = 0
 #if DEBUG
         var events: [(sequence: Int, total: Int)] = []
@@ -286,20 +326,25 @@ actor YouTubeHLSStreamSink {
         // segment AND any finalization callbacks after it when Stop is draining.
         var retained: [BufferedStreamFragment] = []
         for (index, fragment) in queue.enumerated() {
-            if index < endIndex, fragment.type != .initialization {
-                try fragment.removeFile()
+            if range.contains(index), fragment.type != .initialization {
+                fragment.removeFile()
 #if DEBUG
                 events.append((fragment.sequence, droppedFragments + discarded + 1))
 #endif
                 discarded += 1
-            } else { retained.append(fragment) }
+            } else {
+                if index >= range.upperBound, next == nil { next = retained.count }
+                retained.append(fragment)
+            }
         }
         queue = retained
         if discarded > 0 {
             droppedFragments += discarded
-            pendingDiscontinuity = true
+            // The gap belongs to the next upload, unless older saved footage
+            // is still waiting to go first.
+            if keepsOlderMedia, let next { queue[next].followsGap = true }
+            else { pendingDiscontinuity = true }
             bitrateController?.discardedBacklog(now: uploadNow())
-            let reason = buffering.preservesFootage ? "stay within the footage buffer limit" : "recover live latency after overflow"
             LOG("Discarded \(discarded) queued segments to \(reason)", level: .warning)
 #if DEBUG
             let previous = dropReportingTask
@@ -508,13 +553,20 @@ actor YouTubeHLSStreamSink {
                     // The stalled transaction may have outlived several overflow
                     // trims, or its ACK may reveal that the waiting media cannot
                     // arrive in time. Resume with the newest complete segment.
-                    try discardQueuedMedia(before: queue.lastIndex(where: { $0.type == .separable }) ?? 0)
+                    discardQueuedMedia(before: queue.lastIndex(where: { $0.type == .separable }) ?? 0)
                     needsLiveCatchup = false
                 }
                 guard !queue.isEmpty else { break }
-                let stored = queue.removeFirst()
-                let fragment = try stored.read()
-                try stored.removeFile()
+                let fragment: Fragment
+                do { fragment = try queue[0].read() }
+                catch where queue[0].type != .initialization {
+                    // Saved footage that cannot be read back costs only itself.
+                    noteBufferProblem(error)
+                    discardQueuedMedia(in: 0..<1, reason: "skip saved footage that could not be read")
+                    updateBitrateController()
+                    continue
+                }
+                queue.removeFirst().removeFile()
                 currentFragmentType = fragment.type
                 currentDuration = fragment.duration
                 currentBytes = fragment.segment.count
@@ -790,7 +842,8 @@ actor EncodedOutputRouter {
         userAgent: String,
         serviceName: String = MPEGTransportStreamMuxer.defaultServiceName,
         endingPolicy: HLSStreamEndingPolicy = .automatic,
-        reportUploadsStopped: @escaping @Sendable (any Error) async -> Void = { _ in }
+        reportUploadsStopped: @escaping @Sendable (any Error) async -> Void = { _ in },
+        reportBufferProblem: @escaping @Sendable (String) async -> Void = { _ in }
     ) async throws -> String {
         resetOrdering()
         let generation = routingGeneration
@@ -804,7 +857,8 @@ actor EncodedOutputRouter {
             endingPolicy: endingPolicy,
             bitrateController: Self.makeBitrateController(buffering: buffering),
             buffering: buffering,
-            reportUploadsStopped: reportUploadsStopped
+            reportUploadsStopped: reportUploadsStopped,
+            reportBufferProblem: reportBufferProblem
         )
         guard generation == routingGeneration else {
             throw YouTubeHLSPackagingError.notPrepared

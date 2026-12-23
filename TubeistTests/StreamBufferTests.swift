@@ -30,7 +30,7 @@ struct StreamBufferTests {
         #expect(loaded.segment == original.segment)
         #expect(loaded.sequence == 42 && loaded.duration == 1.7 && loaded.discontinuity)
         #expect(loaded.type == .finalization && loaded.container == .mpegTransportStream)
-        try stored.removeFile()
+        stored.removeFile()
         #expect(!FileManager.default.fileExists(atPath: file.path))
         _ = try #require(buffer).store(original)
         buffer = nil
@@ -52,5 +52,17 @@ struct StreamBufferTests {
         #expect(throws: StreamBufferError.self) { try current.read() }
         try FileManager.default.removeItem(at: second.directory)
         #expect(throws: StreamBufferError.self) { try second.store(fragment) }
+    }
+
+    @Test func lowStorageWarnsAboutTheOutputsThatNeedIt() {
+        // 8 Mbps is one million bytes a second.
+        func forecast(seconds: Int64) -> StorageForecast { .init(availableBytes: seconds * 1_000_000, bitsPerSecond: 8_000_000) }
+        #expect(forecast(seconds: 600).warning(recordsLocally: true, buffering: .stayLive) == nil)
+        #expect(forecast(seconds: 599).warning(recordsLocally: true, buffering: .stayLive)?.contains("about 9 minutes") == true)
+        #expect(forecast(seconds: 60).warning(recordsLocally: true, buffering: .preserve60)?.contains("about 1 minute of") == true)
+        #expect(forecast(seconds: 59).warning(recordsLocally: true, buffering: .stayLive)?.contains("less than a minute") == true)
+        #expect(forecast(seconds: 1).warning(recordsLocally: false, buffering: .stayLive) == nil)
+        #expect(forecast(seconds: 120).warning(recordsLocally: false, buffering: .preserve60) == nil)
+        #expect(forecast(seconds: 119).warning(recordsLocally: false, buffering: .preserve60)?.contains("60 seconds") == true)
     }
 }

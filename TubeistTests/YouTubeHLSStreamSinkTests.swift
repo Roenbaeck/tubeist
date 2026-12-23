@@ -113,33 +113,84 @@ struct YouTubeHLSStreamSinkTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }
 
-    @Test(arguments: [false, true])
-    func unavailableDiskBufferReportsOneFailureAndDoesNotPublishAnEnding(writeFailure: Bool) async throws {
+    /// A folder that rejects writes and deletions behaves like a full or failing
+    /// disk, while footage saved earlier stays readable.
+    @Test func failingDiskKeepsSavedAndNewestFootageThenPreservesAgain() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let transport = SerialSinkTransport(clock: SinkUploadClock(), uploadSeconds: 0.1)
-        let reports = UploadStopReports()
+        let stops = UploadStopReports()
+        let warnings = UploadStopReports()
         let sink = YouTubeHLSStreamSink()
-        try await sink.prepare(endpoint: .manualPrimary(streamKey: "test"), sessionIdentifier: "broken_disk",
+        try await sink.prepare(endpoint: .manualPrimary(streamKey: "test"), sessionIdentifier: "full_disk",
+            userAgent: "Tubeist/Test", transport: transport, buffering: .preserve60, bufferDirectory: root,
+            sleeper: { _ in }, reportUploadsStopped: { await stops.append($0) },
+            reportBufferProblem: { await warnings.append($0) })
+        func enqueue(_ sequences: ClosedRange<Int>) async {
+            for sequence in sequences {
+                await sink.enqueue(Fragment(sequence: sequence, segment: directSentinel(UInt8(sequence)),
+                                            duration: 2, container: .mpegTransportStream))
+            }
+        }
+        await enqueue(0...0)
+        try await transport.waitUntilRequested()
+        await enqueue(1...2) // Saved before the disk fails.
+        let folder = try #require(FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: nil).first)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        await enqueue(3...10) // 16 seconds; memory keeps the newest ten.
+        try await warnings.waitForFirst()
+        #expect(await sink.metrics().droppedFragments == 3)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        await enqueue(11...12) // Space returned, so these wait on disk again.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 4)
+        #expect(await !sink.hasStoppedAcceptingSegments)
+
+        await transport.releaseFirstRequest()
+        #expect(try await sink.finish(timeout: successfulSinkShutdownTimeout))
+        // The gap is marked where footage is missing, not on the older footage.
+        let expected = (0...2).map { directSentinel(UInt8($0)) }
+            + [try MPEGTransportStreamMuxer.markingDiscontinuity(directSentinel(6))]
+            + (7...12).map { directSentinel(UInt8($0)) }
+        #expect(await transport.media.map(\.body) == expected)
+        #expect(await transport.endListReceived)
+        #expect(await stops.messages.isEmpty)
+        #expect(await warnings.messages.count == 1)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    @Test func unreadableSavedFootageIsSkippedAndTheStreamContinues() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = SerialSinkTransport(clock: SinkUploadClock(), uploadSeconds: 0.1)
+        let stops = UploadStopReports()
+        let warnings = UploadStopReports()
+        let sink = YouTubeHLSStreamSink()
+        try await sink.prepare(endpoint: .manualPrimary(streamKey: "test"), sessionIdentifier: "purged_disk",
             userAgent: "Tubeist/Test", transport: transport, buffering: .preserve30, bufferDirectory: root,
-            reportUploadsStopped: { await reports.append($0) })
+            sleeper: { _ in }, reportUploadsStopped: { await stops.append($0) },
+            reportBufferProblem: { await warnings.append($0) })
         await sink.enqueue(Fragment(sequence: 0, segment: directSentinel(0), duration: 2, container: .mpegTransportStream))
         try await transport.waitUntilRequested()
-        await sink.enqueue(Fragment(sequence: 1, segment: directSentinel(1), duration: 2, container: .mpegTransportStream))
+        for sequence in 1...2 {
+            await sink.enqueue(Fragment(sequence: sequence, segment: directSentinel(UInt8(sequence)),
+                                        duration: 2, container: .mpegTransportStream))
+        }
         let folder = try #require(FileManager.default.contentsOfDirectory(at: root,
             includingPropertiesForKeys: nil).first)
         try FileManager.default.removeItem(at: folder)
-        if writeFailure {
-            await sink.enqueue(Fragment(sequence: 2, segment: directSentinel(2), duration: 2, container: .mpegTransportStream))
-        } else { await transport.releaseFirstRequest() }
-        try await reports.waitForFirst()
-        #expect(await sink.hasStoppedAcceptingSegments)
-        #expect(sink.latestEncoderFeedback.uploadsStopped)
-        await #expect(throws: YouTubeHLSPackagingError.self) {
-            try await sink.finish(timeout: successfulSinkShutdownTimeout)
-        }
-        #expect(await reports.messages.count == 1)
-        #expect(await !transport.endListReceived)
+        await sink.enqueue(Fragment(sequence: 3, segment: directSentinel(3), duration: 2, container: .mpegTransportStream))
+        await transport.releaseFirstRequest()
+        #expect(try await sink.finish(timeout: successfulSinkShutdownTimeout))
+        #expect(await transport.media.map(\.body) == [directSentinel(0),
+            try MPEGTransportStreamMuxer.markingDiscontinuity(directSentinel(3))])
+        #expect(await sink.metrics().droppedFragments == 2)
+        #expect(await transport.endListReceived)
+        #expect(await stops.messages.isEmpty)
+        try await warnings.waitForFirst()
+        #expect(await warnings.messages.count == 1)
     }
 
     @Test func drainedRecoveryClearsBufferMetricsAndDoesNotDelayTheNextFreshSegment() async throws {
@@ -1171,8 +1222,10 @@ private actor UploadStopReports {
     private(set) var messages: [String] = []
     private let reported = SinkRequestStarted()
 
-    func append(_ error: any Error) {
-        messages.append(error.localizedDescription)
+    func append(_ error: any Error) { append(error.localizedDescription) }
+
+    func append(_ message: String) {
+        messages.append(message)
         reported.signal()
     }
 
