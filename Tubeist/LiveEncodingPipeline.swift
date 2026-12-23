@@ -13,6 +13,9 @@ final class LiveEncodingPipeline {
     private var videoDrops = 0
     private var encoderDropsSeen = 0
     private var encoderFailuresSeen = 0
+    /// Encoders lost in a row without returning a single frame.
+    private var encoderLosses = 0
+    private static let maximumEncoderLosses = 3
     private var streams = false
     private var basePTS: CMTime?
     private var startupAudio: [CMSampleBuffer] = []
@@ -101,6 +104,7 @@ final class LiveEncodingPipeline {
         recordingSalvage = nil
         recordingFailure = nil
         videoDrops = 0
+        encoderLosses = 0
         streams = stream
         basePTS = nil
         startupAudio.removeAll()
@@ -166,7 +170,10 @@ final class LiveEncodingPipeline {
         guard let basePTS else { return }
         let pts = CMTimeSubtract(sourcePTS, basePTS)
         do {
-            guard let missing = try repair?.missingFrames(before: pts) else { return }
+            guard let missing = try repair?.missingFrames(before: pts) else {
+                receiveLateVideo(pixels, at: pts)
+                return
+            }
             // A busy encoder/renderer can skip capture timestamps even while
             // fresh frames keep arriving. Re-encoding every skipped frame in
             // that case creates more work and a growing catch-up loop. Keep
@@ -175,14 +182,32 @@ final class LiveEncodingPipeline {
                now() - arrival >= CaptureLiveness.arrivalGrace {
                 try concealVideo(lastPixels, times: missing)
             }
+            try submitRealVideo(pixels, at: pts)
         } catch CaptureContinuityError.discontinuity {
             let fragments = try beginRecovery(reason: "video timestamp gap")
             _ = try receiveRecovery(sample, video: true)
             await publishFragments(fragments)
             return
+        } catch {
+            let fragments = try beginRecovery(afterLosingEncoder: error)
+            _ = try receiveRecovery(sample, video: true)
+            await publishFragments(fragments)
+            return
         }
-        try submitRealVideo(pixels, at: pts)
         try await publishReadySegments()
+    }
+
+    /// Concealment can run ahead of the camera when its frames start arriving
+    /// later, for example after a stabilization change. A frame behind the last
+    /// duplicate can no longer be encoded, but a new one proves capture is
+    /// alive. Follow its delay, so concealment stops and the camera catches up,
+    /// instead of discarding live video until a full recovery. Duplicate and
+    /// older frames still cannot keep a stalled camera healthy.
+    private func receiveLateVideo(_ pixels: CVPixelBuffer, at pts: CMTime) {
+        guard let newest = lastRealVideoPTS, pts > newest else { return }
+        lastRealVideoPTS = pts
+        lastPixels = pixels
+        liveness?.receivedVideo(at: now())
     }
 
     private func submitRealVideo(_ pixels: CVPixelBuffer, at pts: CMTime) throws {
@@ -263,7 +288,12 @@ final class LiveEncodingPipeline {
             await publishFragments(fragments)
             return
         }
-        if let videoEncoder { try consumeVideo(videoEncoder.takeOutput()) }
+        do {
+            if let videoEncoder { try consumeVideo(videoEncoder.takeOutput()) }
+        } catch {
+            await publishFragments(try beginRecovery(afterLosingEncoder: error))
+            return
+        }
         try await publishReadySegments()
     }
 
@@ -292,11 +322,19 @@ final class LiveEncodingPipeline {
         if audioEncoder.acceptedInput {
             lastRealAudioEndPTS = audioEncoder.inputEndPTS
             liveness?.receivedAudio(at: now())
+        } else if let newest = lastRealAudioEndPTS, let rate = audioEncoder.inputFormat?.sampleRate {
+            // Silence already covers this block, as in receiveLateVideo.
+            let duration = CMTime(seconds: Double(CMSampleBufferGetNumSamples(sample)) / rate, preferredTimescale: 90_000)
+            let end = CMTimeAdd(CMTimeSubtract(pts, basePTS), duration)
+            guard end > newest else { return }
+            lastRealAudioEndPTS = end
+            liveness?.receivedAudio(at: now())
         }
     }
 
     private func consumeVideo(_ samples: [CMSampleBuffer]) throws {
         reportVideoDrops()
+        if !samples.isEmpty { encoderLosses = 0 }
         for sample in samples {
             trackOutputEnd(sample)
             try record(sample, kind: .video)
@@ -388,6 +426,9 @@ final class LiveEncodingPipeline {
         if end.isNumeric { lastOutputEnd = max(lastOutputEnd, end.seconds) }
     }
 
+    /// Fault tests only: iOS can take the encoder away while the app is suspended.
+    func simulateVideoEncoderLoss() { videoEncoder?.simulateSessionLoss() }
+
     /// Called by an independent timer, and directly by deterministic fault tests.
     func checkCapture() async throws {
         guard isActive, !failed, !finalizing, let liveness else { return }
@@ -432,27 +473,61 @@ final class LiveEncodingPipeline {
             await publishFragments(try beginRecovery(reason: reason))
         case .starting, .healthy: break
         case .concealing:
-            if let lastPixels, let pts = lastRealVideoPTS, let arrival = liveness.videoAt,
-               time - arrival >= CaptureLiveness.arrivalGrace, let repair {
-                let until = CMTimeAdd(pts, CMTime(seconds: time - arrival - CaptureLiveness.arrivalGrace, preferredTimescale: 90_000))
-                if let missing = try repair.missingFrames(before: until) {
-                    try concealVideo(lastPixels, times: missing)
-                }
+            do { try concealMissingCapture(at: time, liveness: liveness) }
+            catch {
+                await publishFragments(try beginRecovery(afterLosingEncoder: error))
+                return
             }
-            if let end = lastRealAudioEndPTS, let arrival = liveness.audioAt,
-               time - arrival >= CaptureLiveness.arrivalGrace, let audioEncoder {
-                let until = CMTimeAdd(end, CMTime(seconds: time - arrival - CaptureLiveness.arrivalGrace, preferredTimescale: 90_000))
-                try consumeAudio(audioEncoder.fillSilence(until: until))
-            }
-            if let videoEncoder { try consumeVideo(videoEncoder.takeOutput()) }
             try await publishReadySegments()
         }
+    }
+
+    private func concealMissingCapture(at time: TimeInterval, liveness: CaptureLiveness) throws {
+        if let lastPixels, let pts = lastRealVideoPTS, let arrival = liveness.videoAt,
+           time - arrival >= CaptureLiveness.arrivalGrace, let repair {
+            let until = CMTimeAdd(pts, CMTime(seconds: time - arrival - CaptureLiveness.arrivalGrace, preferredTimescale: 90_000))
+            if let missing = try repair.missingFrames(before: until) {
+                try concealVideo(lastPixels, times: missing)
+            }
+        }
+        if let end = lastRealAudioEndPTS, let arrival = liveness.audioAt,
+           time - arrival >= CaptureLiveness.arrivalGrace, let audioEncoder {
+            let until = CMTimeAdd(end, CMTime(seconds: time - arrival - CaptureLiveness.arrivalGrace, preferredTimescale: 90_000))
+            try consumeAudio(audioEncoder.fillSilence(until: until))
+        }
+        if let videoEncoder { try consumeVideo(videoEncoder.takeOutput()) }
+    }
+
+    /// A lost encoder is replaced like any other capture interruption. Every
+    /// other error, an encoder lost during Stop, and one that keeps
+    /// disappearing before it returns a frame remain failures.
+    private func beginRecovery(afterLosingEncoder error: any Error) throws -> [Fragment] {
+        guard (error as? MediaEncodingError)?.isEncoderSessionLost == true, !finalizing,
+              encoderLosses < Self.maximumEncoderLosses else { throw error }
+        let fragments = try beginRecovery(reason: "the video encoder was lost")
+        encoderLosses += 1
+        return fragments
+    }
+
+    /// Recovery replaces this encoder, so a failed drain only costs its last
+    /// frames. At Stop, only a lost encoder is excused; other failures are reported.
+    private func drainVideoEncoder(replacing: Bool) throws {
+        guard let videoEncoder else { return }
+        var samples: [CMSampleBuffer] = []
+        do { samples = try videoEncoder.finish() }
+        catch where replacing {
+            LOG("The replaced HEVC encoder could not be drained: \(error.localizedDescription)", level: .warning)
+        }
+        if videoEncoder.lostFrames > 0 {
+            LOG("The HEVC encoder was lost before returning its last \(videoEncoder.lostFrames) frames", level: .warning)
+        }
+        try consumeVideo(samples)
     }
 
     private func beginRecovery(reason: String) throws -> [Fragment] {
         guard !finalizing else { throw CaptureContinuityError.discontinuity }
         clearCandidates()
-        if let videoEncoder { try consumeVideo(videoEncoder.finish()) }
+        try drainVideoEncoder(replacing: true)
         if let audioEncoder { try consumeAudio(audioEncoder.finish()) }
         let fragments = try makeReadyFragments()
         // Any unmatched partial GOP stays in the recording, but is unsuitable
@@ -645,7 +720,7 @@ final class LiveEncodingPipeline {
         var packagingFailure: (any Error)?
         do {
             guard basePTS != nil else { throw ContentPackagingError.videoNeverStarted }
-            if let videoEncoder { try consumeVideo(videoEncoder.finish()) }
+            try drainVideoEncoder(replacing: false)
             if let audioEncoder { try consumeAudio(audioEncoder.finish()) }
             guard ContinuousClock().now < deadline else {
                 throw MediaEncodingError.invalid("Media encoding exceeded its shutdown deadline")

@@ -35,6 +35,12 @@ The scenarios cover:
 - Audio delivered 120 ms behind video through a timestamp discontinuity.
   Recovery must hold one video frame until matching audio arrives, and that
   ordinary lag must not start recovery.
+- Video or audio that pauses for 500 ms and then keeps arriving 400 ms later than
+  before. Concealment must hand back to live capture without a recovery, and no
+  uploaded frame may be missing from the stream.
+- An encoder that iOS invalidates while capture runs, while the app is suspended,
+  or just before Stop. The first two must recover with a new encoder, and all
+  three must finish both the stream and the recording.
 - Startup and recovery with only 16 capture-owned audio buffers available;
   holding the originals must not starve the simulated microphone.
 - A network outage long enough to overflow the local segment queue.

@@ -137,7 +137,8 @@ print(f"AUDIO TIMING PASS: {len(uploaded_audio)} unchanged AAC packets; "
       f"maximum timing error {max(audio_timing_errors) * 1000:.3f} ms")
 if result["scenario"] in ("healthy", "second-stream", "startup-audio-overlap", "short-gaps", "stop-boundary", "network-overflow", "network-preserve", "network-preserve-overflow"):
     assert len(recorded) == result["inputVideoFrames"], (len(recorded), result)
-if result["scenario"] in ("healthy", "second-stream", "startup-audio-overlap", "short-gaps", "stop-boundary", "network-preserve"):
+if result["scenario"] in ("healthy", "second-stream", "startup-audio-overlap", "short-gaps", "stop-boundary", "network-preserve",
+                          "video-latency-step", "audio-latency-step"):
     assert uploaded == recorded, "Healthy/repaired media was lost between encoding and upload"
 if result["scenario"] == "second-stream":
     times = presentation_times(recording)

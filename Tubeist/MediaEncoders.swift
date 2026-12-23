@@ -11,6 +11,12 @@ enum MediaEncodingError: LocalizedError {
         case .invalid(let message): message
         }
     }
+
+    /// The encoder itself is gone, for example because iOS reclaimed it while
+    /// the app was suspended. Retrying cannot help; only a new one can continue.
+    var isEncoderSessionLost: Bool {
+        if case .operation(_, kVTInvalidSessionErr) = self { true } else { false }
+    }
 }
 
 func checkMediaStatus(_ status: OSStatus, _ operation: String) throws {
@@ -407,6 +413,8 @@ final class HEVCVideoEncoder {
     private(set) var failedFrames = 0
     private(set) var lastFailureStatus: OSStatus?
     private(set) var recoveryDiscardedFrames = 0
+    /// Submitted frames that a lost encoder session can no longer return.
+    private(set) var lostFrames = 0
     private var recovery: HEVCFrameRecovery
     /// Keyed by the frame number passed through VideoToolbox's frame refcon,
     /// which identifies a dropped frame that has no output sample.
@@ -541,11 +549,23 @@ final class HEVCVideoEncoder {
         return samples
     }
 
+    /// Fault tests only: iOS can invalidate a session it still appears to own.
+    func simulateSessionLoss() {
+        if let session { VTCompressionSessionInvalidate(session) }
+    }
+
     func finish() throws -> [CMSampleBuffer] {
         guard let session else { return [] }
         defer { VTCompressionSessionInvalidate(session); self.session = nil }
-        try checkMediaStatus(VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid),
-                             "Draining HEVC encoder")
+        let status = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        if status == kVTInvalidSessionErr {
+            // Keep what was already delivered. The rest will never arrive, and
+            // must not take the recording or the stream down with it.
+            let samples = (try? takeOutput(adjustsBitrate: false)) ?? []
+            lostFrames = pendingPTS.count
+            return samples
+        }
+        try checkMediaStatus(status, "Draining HEVC encoder")
         let samples = try takeOutput(adjustsBitrate: false)
         guard emittedFrames + droppedFrames + failedFrames + recoveryDiscardedFrames == submittedFrames else {
             throw MediaEncodingError.invalid("The HEVC encoder did not return every submitted frame")
